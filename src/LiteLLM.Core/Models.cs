@@ -19,6 +19,30 @@ public sealed class ServerConfiguration
     public string Deployment { get; set; } = "";
     public string ApiVersion { get; set; } = "";
 }
+/// <summary>Where conversations are copied to, and how that repository authenticates. The token is stored
+/// DPAPI-protected and never written in the clear; authentication mode <c>credential</c> uses whatever Git for
+/// Windows has already stored, which is the default so no secret has to be handled at all.</summary>
+public sealed class SessionSyncSettings
+{
+    public string RepositoryUrl { get; set; } = "";
+    /// <summary>Empty means "create a timestamped branch on the next push". After a push the branch that was
+    /// actually written is kept here, so pull can address it without retyping.</summary>
+    public string Branch { get; set; } = "";
+    /// <summary><c>credential</c>, <c>token</c> or <c>ssh</c>.</summary>
+    public string Authentication { get; set; } = SessionSyncAuthModes.Credential;
+    /// <summary>Only read in token mode. GitHub accepts any non-empty name; GitLab accepts the account name or
+    /// <c>oauth2</c>.</summary>
+    public string Username { get; set; } = "x-access-token";
+    public string ProtectedToken { get; set; } = "";
+    /// <summary>Also copy conversations from solutions other than the one that is open.</summary>
+    public bool IncludeAllSolutions { get; set; }
+    public int TimeoutSeconds { get; set; } = 300;
+    /// <summary>The last branch a push wrote, and when. Shown in the Dashboard so a branch created for one push can
+    /// be found again; it is not an instruction.</summary>
+    public string LastBranch { get; set; } = "";
+    public string LastPushUtc { get; set; } = "";
+}
+
 public sealed class UserSettings
 {
     public List<ServerConfiguration> Servers { get; set; } = new List<ServerConfiguration>();
@@ -88,6 +112,9 @@ public sealed class UserSettings
     /// the active editor in the chat's context. On by default; the composer's Auto button turns it off.</summary>
     public bool AutoAttachActiveDocument { get; set; } = true;
     public string LoggingLevel { get; set; } = "Information";
+    /// <summary>Conversation transfer to a Git repository. Written by the Dashboard's Sessions page; the options
+    /// page does not touch it, so applying options cannot wipe a configured repository.</summary>
+    public SessionSyncSettings SessionSync { get; set; } = new SessionSyncSettings();
 
     /// <summary>MCP servers configured in the Dashboard. This list is saved by the Dashboard; the options page
     /// carries only the global switches, and ApplyOptions must not overwrite it.</summary>

@@ -324,6 +324,42 @@ use. It is the answer to opencode's `bash`-opening-a-browser, given a protocol i
 - **The Claude backend is not this tool.** The CLI runs its own harness and its own tools; `browser` is LiteLLM-only
   in the same way every other built-in tool is.
 
+## Conversations in Git
+
+`SessionSyncClient` (Core) copies conversations to a branch, and the Dashboard's **Sessions** page
+(`SessionSyncControl`) is the only caller. It is not an options page: applying options must not overwrite a
+configured repository, which is why MCP servers, skills and this page all live in the Dashboard.
+
+- **Git runs in a clone of its own** under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync`, so a push can never
+  stage or change the solution's working tree. `PrepareAsync` initialises it once with `core.autocrlf=false`,
+  because the pack writes LF on purpose and a checkout must not rewrite it and manufacture a diff on every pull.
+  Every command names the repository explicitly, so the folder's `origin` is a convenience and never decides where a
+  push goes.
+- **The pack is one file per conversation** under `sessions/<id:N>.json` plus `sessions.json`, and only those two
+  paths are staged. One file per chat is what makes a branch reviewable and what lets `Read` skip a damaged file and
+  report it instead of failing the whole pull. `ChatSessionStore.NormalizeSession` is public for exactly this: an
+  imported conversation is as untrusted as a stored one and is bounded before it can reach the chat list, and an
+  interrupted turn arrives as cancelled.
+- **A branch is written as a snapshot.** A new branch is created with `--orphan` and `read-tree --empty`, so today's
+  branch does not inherit the conversations of the branch it replaced; an existing branch is fetched and checked out
+  and gets one commit on top. The push is never forced — `rejected` becomes a sentence about pulling first.
+- **Authentication is three modes because each sends something different.** `credential` (the default) uses what Git
+  for Windows stored; `token` keeps the PAT DPAPI-protected and sends it as one `http.extraHeader=Authorization: Basic`
+  rather than in the URL, where the fetch that used it would leave it in `.git/FETCH_HEAD`; `ssh` sets
+  `GIT_SSH_COMMAND=ssh -o BatchMode=yes`. Every command sets `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`: a
+  prompt with no window is indistinguishable from a slow network, and only the timeout would end it.
+- **Pull merges, it never deletes.** `SessionSyncPack.Merge` matches by id, keeps the newer `UpdatedUtc`, and refuses
+  an import that would exceed `ChatStateLimits.MaxSessions` — counted and reported rather than allowed to push a
+  local chat out on the next save. Saving fires `SessionsChanged`, which is what reloads the chat's list.
+- **The page is the disclosure.** It lists every conversation a push would write, its plaintext warning names the
+  content (messages, tool output, previews, plans, added folders), and an existing branch gets one confirmation
+  because the push replaces what an earlier one wrote. A failure opens the redacted command log; nothing is retried.
+- **The default branch is local time to the second** (`sessions/yyyy-MM-dd-HH-mm-ss`), and `IsValidBranchName`
+  restates the `check-ref-format` rules so a bad name is refused before a process starts. After a push the used
+  branch stays in the box with the sentence that says how to get a new one.
+- **Both backends travel.** The page reads the stored conversations rather than a harness, so LiteLLM and Claude
+  chats are pushed alike and the list labels each one; no agent tool, prompt or approval path is involved.
+
 ## Style
 
 - One concept per file.

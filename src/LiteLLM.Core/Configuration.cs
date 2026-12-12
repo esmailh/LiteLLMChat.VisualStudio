@@ -31,6 +31,7 @@ public sealed class SettingsStore
         {
             var settings = JsonConvert.DeserializeObject<UserSettings>(File.ReadAllText(_path)) ?? new UserSettings();
             if (settings.McpServers == null) settings.McpServers = new List<McpServerConfiguration>();
+            if (settings.SessionSync == null) settings.SessionSync = new SessionSyncSettings();
             foreach (var server in settings.McpServers.Where(server => server != null)) McpSecrets.FromStorage(server);
             return settings;
         }

@@ -111,130 +111,7 @@ public sealed class ChatSessionStore
     {
         if (document.Version <= 0) document.Version = 1;
         document.Sessions ??= new List<ChatSessionState>();
-        foreach (var session in document.Sessions)
-        {
-            session.ExecutionBackend = string.Equals(session.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase) ? "claude" : "litellm";
-            session.ClaudeSessionId = session.ClaudeSessionId ?? "";
-            // Selected skill names are the user's choice, kept across a reload. Bounded like every other list in a
-            // stored document: a hand-edited file must not make a prompt grow without limit. A name that no longer
-            // matches a skill stays here on purpose — the turn reports it, and the user removes it from the chip.
-            session.Plan = (session.Plan ?? new List<PlanStep>()).Where(step => step != null).Take(50).ToList();
-            foreach (var step in session.Plan) step.Instruction = ChatStateLimits.Clip(step.Instruction ?? "", 4000);
-            session.SelectedSkills = (session.SelectedSkills ?? new List<string>())
-                .Where(name => !string.IsNullOrWhiteSpace(name))
-                .Select(name => name.Trim())
-                .Where(name => name.Length <= SkillFrontmatter.MaxNameChars)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(MaxSelectedSkills)
-                .ToList();
-            // Added project folders are a property of the conversation, and each one widens what a tool may read and
-            // write. Normalized to the full form the resolver compares against, deduplicated the way Windows compares
-            // folders, and capped — a hand-edited file must not turn one conversation into a disk-wide grant. The
-            // solution itself is not stored here: it is read from the environment, so adding it would be a second
-            // spelling of a root that is already the first one.
-            session.ExtraRoots = (session.ExtraRoots ?? new List<string>())
-                .Select(Workspace.Normalize)
-                .Where(root => root.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(Workspace.MaxExtraRoots)
-                .ToList();
-            session.Turns ??= new List<ChatTurnState>();
-            // Laid out as a row of the history drop-down, so it is shaped as one line here rather than at each place that
-            // shows it — including the titles already on disk, which is what repairs a conversation an older build
-            // clipped with a marker that carried a line break in it.
-            // A title an older build clipped with the transcript helper carries that helper's marker, which is the
-            // extension's own note about what it dropped and was never part of anyone's conversation name. Taken off
-            // before OneLine rather than after, because the marker opens with the line break that OneLine replaces.
-            var title = ChatStateLimits.OneLine((session.Title ?? "").Replace(ChatStateLimits.TruncationMarker, ""), 120);
-            session.Title = title.Length == 0 ? "New chat" : title;
-            session.Turns = session.Turns
-                .Where(t => t != null)
-                .OrderBy(t => t.StartedUtc)
-                .Skip(Math.Max(0, session.Turns.Count - ChatStateLimits.MaxTurnsPerSession))
-                .ToList();
-            // The anchor is a size, not an index: a stored document that claims more than this session could
-            // possibly hold is dropped rather than used, because the estimate it would produce is a guess in the
-            // wrong direction (too small), and too small is the direction that refuses a turn.
-            session.MeasuredPromptTokens = Math.Max(0, session.MeasuredPromptTokens);
-            session.MeasuredPromptChars = Math.Max(0, session.MeasuredPromptChars);
-            session.MeasuredPromptModel ??= "";
-            // A checkpoint's boundary is an index into the flattened transcript. A turn head-sliced on the way to
-            // disk moves every index after it, and a checkpoint that was trusted anyway would skip messages it
-            // never stood for. The text is kept — it is the only record of the sliced-away turns — and the
-            // boundary is dropped so the next turn folds the conversation again from its beginning.
-            var sliced = false;
-            foreach (var turn in session.Turns)
-            {
-                turn.Messages ??= new List<ChatMessage>();
-                turn.Context ??= new List<ChatContextItem>();
-                var skip = Math.Max(0, turn.Messages.Count - ChatStateLimits.MaxMessagesPerTurn);
-                if (skip > 0) sliced = true;
-                turn.Messages = ChatStateLimits.Sanitize(turn.Messages.Skip(skip).Select(ChatStateLimits.CopyMessage));
-                turn.Context = turn.Context.Take(12).Select(c => new ChatContextItem
-                {
-                    Kind = ChatStateLimits.Clip(c.Kind, 80),
-                    Label = ChatStateLimits.Clip(c.Label, 240),
-                    Preview = ChatStateLimits.Clip(c.Preview, ChatStateLimits.MaxContextPreviewChars)
-                }).ToList();
-                // A build log arrives from the Error List, which is unbounded, so it is bounded here the way the
-                // context is: the counts and the summary are what the row shows, and the detail only fills the
-                // tooltip and the model's note.
-                if (turn.Build != null)
-                {
-                    turn.Build.Detail = ChatStateLimits.Clip(turn.Build.Detail ?? "", BuildDiagnostics.MaxDetailChars);
-                    turn.Build.Summary = ChatStateLimits.OneLine(turn.Build.Summary, 200);
-                }
-                // A test report arrives from a runner's console output, so it is bounded exactly like the build
-                // report it is shaped as — including its failure text, which is a stack trace and can be long.
-                if (turn.Tests != null)
-                {
-                    turn.Tests.Detail = ChatStateLimits.Clip(turn.Tests.Detail ?? "", TestDiagnostics.MaxDetailChars);
-                    turn.Tests.Summary = ChatStateLimits.OneLine(turn.Tests.Summary, 200);
-                }
-                // Counts come from the server's JSON, which this file does not otherwise trust, and a negative
-                // count would render as a total smaller than its parts.
-                if (turn.Usage != null)
-                {
-                    turn.Usage.PromptTokens = Math.Max(0, turn.Usage.PromptTokens);
-                    turn.Usage.CompletionTokens = Math.Max(0, turn.Usage.CompletionTokens);
-                    turn.Usage.TotalTokens = Math.Max(0, turn.Usage.TotalTokens);
-                }
-                // Checkpoints and their rows are model output, so they arrive without a size like a build log
-                // does, and they are bounded the same way. The row list is capped as well: a turn that compacted
-                // more often than this stopped being a conversation and became a loop.
-                turn.Summaries ??= new List<CompactionReport>();
-                turn.Summaries = turn.Summaries
-                    .Where(s => s != null)
-                    .Take(ContextCompaction.MaxPerTurn)
-                    .Select(s => new CompactionReport
-                    {
-                        Messages = Math.Max(0, s.Messages),
-                        Summary = ChatStateLimits.OneLine(s.Summary, 200),
-                        // The coverage line is a sentence built from the transcript, so it is bounded like the
-                        // label it sits beside rather than trusted at whatever length it was written.
-                        Covered = ChatStateLimits.OneLine(s.Covered ?? "", 400),
-                        Detail = ChatStateLimits.Clip(s.Detail ?? "", ContextCompaction.MaxSummaryChars),
-                        Trigger = ChatStateLimits.OneLine(s.Trigger ?? "", 20)
-                    })
-                    .ToList();
-                if (turn.Compaction != null)
-                {
-                    turn.Compaction.Text = ChatStateLimits.Clip(turn.Compaction.Text ?? "", ContextCompaction.MaxSummaryChars);
-                    if (turn.Compaction.Covered < 0) turn.Compaction.Covered = 0;
-                    // A checkpoint is model output and must not be an empty message at the head of a request.
-                    if (turn.Compaction.Text.Length == 0) turn.Compaction = null;
-                }
-                if (recoverInterrupted && (turn.Status == ChatTurnStatus.Pending || turn.Status == ChatTurnStatus.Streaming))
-                {
-                    turn.Status = ChatTurnStatus.Cancelled;
-                    turn.Error = "The previous Visual Studio session ended while this response was running.";
-                    turn.CompletedUtc ??= DateTime.UtcNow;
-                }
-            }
-            if (sliced)
-                foreach (var turn in session.Turns)
-                    if (turn.Compaction != null) turn.Compaction.Covered = 0;
-        }
+        foreach (var session in document.Sessions) NormalizeSession(session, recoverInterrupted);
         document.Sessions = document.Sessions
             .Where(s => s != null)
             .OrderByDescending(s => s.UpdatedUtc)
@@ -245,5 +122,134 @@ public sealed class ChatSessionStore
             var session = NewSession(); document.Sessions.Add(session); document.ActiveSessionId = session.Id;
         }
         if (!document.Sessions.Any(s => s.Id == document.ActiveSessionId)) document.ActiveSessionId = document.Sessions[0].Id;
+    }
+
+    /// <summary>Bounds one conversation — the same rules a whole stored document goes through, because a session
+    /// that arrives from somewhere else (a Git branch, a file) is exactly as untrusted as one read from disk and
+    /// must not reach the chat list unbounded. Public so the sync pack can normalize what it imports without
+    /// writing it first and reading it back.</summary>
+    public static void NormalizeSession(ChatSessionState session, bool recoverInterrupted = true)
+    {
+        session.ExecutionBackend = string.Equals(session.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase) ? "claude" : "litellm";
+        session.ClaudeSessionId = session.ClaudeSessionId ?? "";
+        // Selected skill names are the user's choice, kept across a reload. Bounded like every other list in a
+        // stored document: a hand-edited file must not make a prompt grow without limit. A name that no longer
+        // matches a skill stays here on purpose — the turn reports it, and the user removes it from the chip.
+        session.Plan = (session.Plan ?? new List<PlanStep>()).Where(step => step != null).Take(50).ToList();
+        foreach (var step in session.Plan) step.Instruction = ChatStateLimits.Clip(step.Instruction ?? "", 4000);
+        session.SelectedSkills = (session.SelectedSkills ?? new List<string>())
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name.Trim())
+            .Where(name => name.Length <= SkillFrontmatter.MaxNameChars)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(MaxSelectedSkills)
+            .ToList();
+        // Added project folders are a property of the conversation, and each one widens what a tool may read and
+        // write. Normalized to the full form the resolver compares against, deduplicated the way Windows compares
+        // folders, and capped — a hand-edited file must not turn one conversation into a disk-wide grant. The
+        // solution itself is not stored here: it is read from the environment, so adding it would be a second
+        // spelling of a root that is already the first one.
+        session.ExtraRoots = (session.ExtraRoots ?? new List<string>())
+            .Select(Workspace.Normalize)
+            .Where(root => root.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(Workspace.MaxExtraRoots)
+            .ToList();
+        session.Turns ??= new List<ChatTurnState>();
+        // Laid out as a row of the history drop-down, so it is shaped as one line here rather than at each place that
+        // shows it — including the titles already on disk, which is what repairs a conversation an older build
+        // clipped with a marker that carried a line break in it.
+        // A title an older build clipped with the transcript helper carries that helper's marker, which is the
+        // extension's own note about what it dropped and was never part of anyone's conversation name. Taken off
+        // before OneLine rather than after, because the marker opens with the line break that OneLine replaces.
+        var title = ChatStateLimits.OneLine((session.Title ?? "").Replace(ChatStateLimits.TruncationMarker, ""), 120);
+        session.Title = title.Length == 0 ? "New chat" : title;
+        session.Turns = session.Turns
+            .Where(t => t != null)
+            .OrderBy(t => t.StartedUtc)
+            .Skip(Math.Max(0, session.Turns.Count - ChatStateLimits.MaxTurnsPerSession))
+            .ToList();
+        // The anchor is a size, not an index: a stored document that claims more than this session could
+        // possibly hold is dropped rather than used, because the estimate it would produce is a guess in the
+        // wrong direction (too small), and too small is the direction that refuses a turn.
+        session.MeasuredPromptTokens = Math.Max(0, session.MeasuredPromptTokens);
+        session.MeasuredPromptChars = Math.Max(0, session.MeasuredPromptChars);
+        session.MeasuredPromptModel ??= "";
+        // A checkpoint's boundary is an index into the flattened transcript. A turn head-sliced on the way to
+        // disk moves every index after it, and a checkpoint that was trusted anyway would skip messages it
+        // never stood for. The text is kept — it is the only record of the sliced-away turns — and the
+        // boundary is dropped so the next turn folds the conversation again from its beginning.
+        var sliced = false;
+        foreach (var turn in session.Turns)
+        {
+            turn.Messages ??= new List<ChatMessage>();
+            turn.Context ??= new List<ChatContextItem>();
+            var skip = Math.Max(0, turn.Messages.Count - ChatStateLimits.MaxMessagesPerTurn);
+            if (skip > 0) sliced = true;
+            turn.Messages = ChatStateLimits.Sanitize(turn.Messages.Skip(skip).Select(ChatStateLimits.CopyMessage));
+            turn.Context = turn.Context.Take(12).Select(c => new ChatContextItem
+            {
+                Kind = ChatStateLimits.Clip(c.Kind, 80),
+                Label = ChatStateLimits.Clip(c.Label, 240),
+                Preview = ChatStateLimits.Clip(c.Preview, ChatStateLimits.MaxContextPreviewChars)
+            }).ToList();
+            // A build log arrives from the Error List, which is unbounded, so it is bounded here the way the
+            // context is: the counts and the summary are what the row shows, and the detail only fills the
+            // tooltip and the model's note.
+            if (turn.Build != null)
+            {
+                turn.Build.Detail = ChatStateLimits.Clip(turn.Build.Detail ?? "", BuildDiagnostics.MaxDetailChars);
+                turn.Build.Summary = ChatStateLimits.OneLine(turn.Build.Summary, 200);
+            }
+            // A test report arrives from a runner's console output, so it is bounded exactly like the build
+            // report it is shaped as — including its failure text, which is a stack trace and can be long.
+            if (turn.Tests != null)
+            {
+                turn.Tests.Detail = ChatStateLimits.Clip(turn.Tests.Detail ?? "", TestDiagnostics.MaxDetailChars);
+                turn.Tests.Summary = ChatStateLimits.OneLine(turn.Tests.Summary, 200);
+            }
+            // Counts come from the server's JSON, which this file does not otherwise trust, and a negative
+            // count would render as a total smaller than its parts.
+            if (turn.Usage != null)
+            {
+                turn.Usage.PromptTokens = Math.Max(0, turn.Usage.PromptTokens);
+                turn.Usage.CompletionTokens = Math.Max(0, turn.Usage.CompletionTokens);
+                turn.Usage.TotalTokens = Math.Max(0, turn.Usage.TotalTokens);
+            }
+            // Checkpoints and their rows are model output, so they arrive without a size like a build log
+            // does, and they are bounded the same way. The row list is capped as well: a turn that compacted
+            // more often than this stopped being a conversation and became a loop.
+            turn.Summaries ??= new List<CompactionReport>();
+            turn.Summaries = turn.Summaries
+                .Where(s => s != null)
+                .Take(ContextCompaction.MaxPerTurn)
+                .Select(s => new CompactionReport
+                {
+                    Messages = Math.Max(0, s.Messages),
+                    Summary = ChatStateLimits.OneLine(s.Summary, 200),
+                    // The coverage line is a sentence built from the transcript, so it is bounded like the
+                    // label it sits beside rather than trusted at whatever length it was written.
+                    Covered = ChatStateLimits.OneLine(s.Covered ?? "", 400),
+                    Detail = ChatStateLimits.Clip(s.Detail ?? "", ContextCompaction.MaxSummaryChars),
+                    Trigger = ChatStateLimits.OneLine(s.Trigger ?? "", 20)
+                })
+                .ToList();
+            if (turn.Compaction != null)
+            {
+                turn.Compaction.Text = ChatStateLimits.Clip(turn.Compaction.Text ?? "", ContextCompaction.MaxSummaryChars);
+                if (turn.Compaction.Covered < 0) turn.Compaction.Covered = 0;
+                // A checkpoint is model output and must not be an empty message at the head of a request.
+                if (turn.Compaction.Text.Length == 0) turn.Compaction = null;
+            }
+            if (recoverInterrupted && (turn.Status == ChatTurnStatus.Pending || turn.Status == ChatTurnStatus.Streaming))
+            {
+                turn.Status = ChatTurnStatus.Cancelled;
+                turn.Error = "The previous Visual Studio session ended while this response was running.";
+                turn.CompletedUtc ??= DateTime.UtcNow;
+            }
+        }
+        if (sliced)
+            foreach (var turn in session.Turns)
+                if (turn.Compaction != null) turn.Compaction.Covered = 0;
     }
 }

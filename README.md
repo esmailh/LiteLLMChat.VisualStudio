@@ -7,7 +7,17 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete user-facing feature guide,
 
 A native WPF VSIX for chatting with any OpenAI-compatible LiteLLM gateway without leaving Visual Studio. It supports multiple servers, model discovery, streaming, reasoning display, read and edit tools, a browser window the agent drives and stays signed in to, VS Code–style context attachments, project folders a conversation can reach beyond the solution, MCP servers, Agent Skills, a Claude Code backend, diagnostics, DPAPI-protected API keys, and a local conversation history.
 
-## Current release — 1.8.15 (2026-11-21)
+## Current release — 1.8.16 (2026-12-12)
+
+Version **1.8.16** is one page that lets conversations leave this machine without leaving the IDE: **Dashboard > Sessions**, titled **Conversations in Git**. Point it at a repository of your own and **Push** writes the conversations the page lists to a branch; **Pull** reads a branch back on another machine and adds or updates the chats it finds. **Test connection** proves the address, the branch and the credentials and lists the repository's branches first. It is a Dashboard page rather than an options page on purpose — applying options must not overwrite a configured repository, which is the same reason MCP servers and skills already live there.
+
+The push happens in a copy of the repository under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync`, so it never touches the solution's working tree. One readable JSON file per conversation goes under `sessions/`, with `sessions.json` as a manifest, and only those two paths are staged — other files on the branch are left alone. Leave **Branch** empty and a push creates `sessions/yyyy-MM-dd-HH-mm-ss` from the local clock; name a branch and it is used as given. A push onto a new branch starts it with an empty history, so a branch made for today does not inherit the conversations of the branch it replaced; a push onto an existing branch adds one commit on top of it. A push is never forced: if the branch moved while the push was being prepared, the page says so and asks for a pull first. After a push the branch that was written stays in the box, with the sentence that says how to get a new one.
+
+Authentication is three choices because they send different things. **Git credential manager** uses whatever Git for Windows has already stored and keeps no secret here; **personal access token** stores the token DPAPI-protected for the current Windows account and sends it as one Basic header, never inside the repository address, where it would be written into `.git/FETCH_HEAD`; **SSH key** uses the key `ssh` already offers, in `BatchMode`, so a passphrase that cannot prompt fails instead of hanging. A missing credential fails in every mode — `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` are set on every command — because a prompt with no window looks exactly like a slow network.
+
+A pull only adds or updates by conversation id and never deletes a local chat: the newer `UpdatedUtc` wins. Each solution keeps its 20 newest conversations, so an import that does not fit is skipped and counted rather than evicting a local one. Conversations are written as plain JSON — messages, tool output, attached file previews, plans, added folder paths — and the page says so beside the list, before the button is pressed; a secret pasted into a chat is pushed with it. A failure opens its own command log, with the token and any URL credential redacted, so nothing has to be retried to find out what happened.
+
+## Previously — 1.8.15 (2026-11-21)
 
 Version **1.8.15** answers the sentence 1.8.14 left in place: «من امکان دیدن یا کلیک‌کردن داخل تب مرورگر و دسترسی به نشست حساب شما را ندارم». It was true of the old tool, and it is now false for the window the agent opens. **`browser`** drives a real Chromium window — Chrome or Edge — with a profile of its own under `%LOCALAPPDATA%\LiteLLM.VisualStudio\browser`. Sign in once in that window and the session is still there on the next message and after a restart.
 
@@ -79,7 +89,7 @@ The current installer is **`LiteLLM.VisualStudio.vsix`**. Version numbers are ma
 - Retains the 300000-character maximum; a smaller model can receive a lower estimated allowance after reserving response space and headroom.
 - Includes optional RTK Git-output filtering, local EXE MCP imports, confirmed Git/GitLab workflows, Claude progress/authentication diagnostics and the reliability fixes described below.
 
-**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.14** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
+**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.16** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
 
 ## Requirements
 
@@ -121,7 +131,7 @@ The header and the composer reflow with the pane. Below about 820px the conversa
 - **Verification and safety:** explicit build outcomes, same-round test gating, dispatch-time permission checks, fail-closed approvals and linked-path rejection for workspace file tools.
 - **Session reliability:** saving a running turn no longer cancels it; interrupted-turn recovery occurs on load.
 
-These describe the **1.8.14** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
+These describe the **1.8.16** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
 
 ## Model-aware request budgeting (LiteLLM)
 
@@ -239,6 +249,18 @@ A conversation is not limited to the folder the solution lives in. **Project** i
 - **Commands and the build stay on the solution.** A working directory is one folder, so the terminal, Git and GitLab tools run from the solution, and the automatic build and test check covers the open solution only. The prompt says so, and the row drawn when a project is added repeats it. To verify an added folder, ask the agent to run that folder's own build command.
 - **On the Claude backend** each added folder is handed to the CLI as `--add-dir` and named in the prompt, so Claude's own tools can reach it.
 - **Removing is immediate but not destructive.** Taking a folder out of the list stops further reads and writes there; edits already applied stay applied, and each one is still listed among the turn's changes with its own Undo.
+
+## Conversations in Git
+
+**Dashboard > Sessions** copies conversations to a branch you own and reads them back. It is the answer to closing the laptop: the chats stop being a file only this machine has.
+
+- **Configure it once.** The address, branch and authentication are saved with the rest of the settings, in `settings.json`; a token is kept DPAPI-protected, not in the clear. **Test connection** reads the branch list without writing anything, and the picker under the branch box fills from it.
+- **The push is not in your checkout.** A dedicated clone under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync` is where Git runs, so a push can never stage or touch the solution's working tree. Only `sessions/` and `sessions.json` are added, so a branch that also holds other files keeps them.
+- **The branch name is yours or the clock's.** Empty means `sessions/yyyy-MM-dd-HH-mm-ss` in local time. A new name is created empty; an existing one gets one commit on top. The push is a normal fast-forward, never a force, and a branch that moved in the meantime is reported rather than overwritten.
+- **What travels is what is listed.** The card above the buttons lists every conversation the push will write, with its turn and message counts. Empty conversations are left out, and **Include conversations from every solution on this machine** widens the list beyond the open solution — off by default, because one solution's chats are not another solution's business.
+- **A pull adds and updates, never deletes.** A conversation is matched by id and the newer `UpdatedUtc` wins, so a chat edited here is not replaced by an older copy from the branch. The 20-conversation limit is enforced on import: what does not fit is skipped and counted.
+- **The token is one choice of three.** The Git credential manager needs no secret here, a personal access token is stored protected and sent as a header, and SSH uses the key ssh already has. Every Git command runs with `GIT_TERMINAL_PROMPT=0`, so a missing credential fails with a sentence instead of waiting at a prompt that has no window.
+- **Plain text is the format.** A pushed conversation is readable JSON: prompts, replies, tool output, attachment previews, plans and added folder paths included. The page says this beside the list. Treat the repository's access as the same decision as the conversation's contents.
 
 ## Tools
 

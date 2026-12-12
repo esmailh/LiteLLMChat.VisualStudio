@@ -1,0 +1,89 @@
+<UserControl x:Class="LiteLLM.VisualStudio.SessionSyncControl" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="clr-namespace:Microsoft.VisualStudio.PlatformUI;assembly=Microsoft.VisualStudio.Shell.15.0">
+ <UserControl.Resources>
+  <ResourceDictionary>
+   <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/LiteLLM.VisualStudio;component/ThemeResources.xaml"/></ResourceDictionary.MergedDictionaries>
+   <Style x:Key="FieldLabel" TargetType="TextBlock"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,0,0,3"/></Style>
+   <Style x:Key="Hint" TargetType="TextBlock" BasedOn="{StaticResource Caption}"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Margin" Value="0,3,0,0"/></Style>
+   <DataTemplate x:Key="ConversationTemplate">
+    <StackPanel Margin="0,2">
+     <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+     <TextBlock Text="{Binding Meta}" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+    </StackPanel>
+   </DataTemplate>
+  </ResourceDictionary>
+ </UserControl.Resources>
+ <Grid Background="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowBackgroundBrushKey}}">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+  <Border Grid.Row="0" Background="{DynamicResource {x:Static ui:EnvironmentColors.EnvironmentBackgroundBrushKey}}" BorderBrush="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowBorderBrushKey}}" BorderThickness="0,0,0,1" Padding="16,10">
+   <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <StackPanel x:Name="HeaderText" Margin="0,0,12,0">
+     <TextBlock Text="Conversations in Git" Style="{StaticResource PageTitle}"/>
+     <TextBlock Text="Copy this solution's chats to a branch you own, and read them back on another machine." Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+    </StackPanel>
+    <StackPanel x:Name="HeaderActions" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+     <Button x:Name="SaveButton" Content="Save settings" Click="Save_Click" ToolTip="Keep the address, branch, authentication and token for the next Visual Studio session."/>
+     <Button x:Name="PullButton" Content="Pull" Click="Pull_Click" ToolTip="Read the branch and add or update conversations here. Nothing local is deleted, and a conversation that is newer here is kept."/>
+     <Button x:Name="PushButton" Content="Push" Style="{StaticResource PrimaryButton}" Click="Push_Click" ToolTip="Write the conversations listed below to the branch. The branch's sessions folder is replaced by them."/>
+     <Button x:Name="CancelButton" Content="Cancel" Visibility="Collapsed" Click="Cancel_Click"/>
+    </StackPanel>
+   </Grid>
+  </Border>
+  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+   <StackPanel Margin="16,12,16,20">
+    <Border Style="{StaticResource Card}">
+     <StackPanel>
+      <TextBlock Text="Repository" Style="{StaticResource SectionTitle}"/>
+      <TextBlock Text="A repository of your own. Pushes happen in a copy the extension keeps under your local app data, so the solution's working tree is never touched." Style="{StaticResource Hint}" Margin="0,2,0,10"/>
+      <TextBlock Text="Address" Style="{StaticResource FieldLabel}"/>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <TextBox x:Name="RepoBox" VerticalAlignment="Center" ToolTip="https://github.com/you/conversations.git, ssh://git@host/path or git@host:path"/>
+       <Button Grid.Column="1" x:Name="TestButton" Content="Test connection" Click="Test_Click" Margin="8,0,0,0"/>
+      </Grid>
+      <TextBlock Text="Branch" Style="{StaticResource FieldLabel}" Margin="0,10,0,3"/>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <TextBox x:Name="BranchBox" VerticalAlignment="Center"/>
+       <Button Grid.Column="1" x:Name="ReadBranchesButton" Content="Read branches" Click="Test_Click" Margin="8,0,0,0" ToolTip="Connect to the repository, list the branches it already has, and say whether the branch in the box exists."/>
+      </Grid>
+      <TextBlock x:Name="BranchHint" Style="{StaticResource Hint}"/>
+      <ComboBox x:Name="BranchPicker" Margin="0,6,0,0" Visibility="Collapsed" SelectionChanged="BranchPicker_SelectionChanged" ToolTip="Branches the repository already has. Choosing one fills the branch box above."/>
+      <TextBlock Text="Authentication" Style="{StaticResource FieldLabel}" Margin="0,10,0,3"/>
+      <ComboBox x:Name="AuthBox" Width="280" HorizontalAlignment="Left" DisplayMemberPath="Label" SelectedValuePath="Value" SelectionChanged="Auth_Changed"/>
+      <TextBlock x:Name="AuthHint" Style="{StaticResource Hint}"/>
+      <Grid x:Name="TokenPanel" Margin="0,10,0,0" Visibility="Collapsed"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+       <StackPanel><TextBlock Text="Username" Style="{StaticResource FieldLabel}"/><TextBox x:Name="UsernameBox"/></StackPanel>
+       <StackPanel Grid.Column="2"><TextBlock Text="Token" Style="{StaticResource FieldLabel}"/><PasswordBox x:Name="TokenBox"/></StackPanel>
+      </Grid>
+      <TextBlock x:Name="TokenWarning" Style="{StaticResource Hint}" Visibility="Collapsed"/>
+      <CheckBox x:Name="IncludeAll" Content="Include conversations from every solution on this machine" Margin="0,12,0,0" Checked="IncludeAll_Changed" Unchecked="IncludeAll_Changed" ToolTip="Off, only this solution's conversations are written. On, the ones saved for other solutions travel too."/>
+     </StackPanel>
+    </Border>
+    <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+     <StackPanel>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <TextBlock Text="What a push writes" Style="{StaticResource SectionTitle}"/>
+       <TextBlock x:Name="CountText" Grid.Column="1" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+      </Grid>
+      <ListBox x:Name="Conversations" MaxHeight="230" Margin="0,8,0,0" ItemTemplate="{StaticResource ConversationTemplate}"/>
+      <TextBlock Text="Only these conversations are written: the branch's sessions folder is replaced by them, and nothing else on the branch is staged. Empty conversations are left out. Each solution keeps its 20 most recent conversations, so a pull imports what fits and says what it skipped." Style="{StaticResource Hint}"/>
+      <TextBlock Text="⚠ Conversations are written as plain JSON — messages, tool output, attached file previews, plans and added folder paths. A secret pasted into a chat is pushed with it." Style="{StaticResource Hint}" Margin="0,8,0,0"/>
+     </StackPanel>
+    </Border>
+    <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+     <StackPanel>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <StackPanel>
+        <TextBlock x:Name="StatusTitle" Text="Nothing has been pushed from this page yet." FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock x:Name="StatusCaption" Style="{StaticResource Hint}"/>
+       </StackPanel>
+       <ProgressBar x:Name="Progress" Grid.Column="1" Width="140" Height="3" IsIndeterminate="True" Visibility="Collapsed" VerticalAlignment="Center" Margin="12,0,0,0"/>
+      </Grid>
+      <Expander x:Name="DetailExpander" Header="Details" Margin="0,8,0,0" Visibility="Collapsed">
+       <TextBox x:Name="DetailBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" FontFamily="Consolas" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Margin="0,6,0,0"/>
+      </Expander>
+     </StackPanel>
+    </Border>
+   </StackPanel>
+  </ScrollViewer>
+ </Grid>
+</UserControl>

@@ -23,6 +23,7 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **Safe editing workflow** with optional confirmation, visible diffs, Undo, and Visual Studio integration.
 - **Automatic build verification** after edits, with errors handed back to the assistant to fix — for any project type — and an optional test run once the build passes.
 - **Conversation history** with multiple sessions, rename-from-first-prompt, delete, retry, cancellation, and a per-conversation switch to send only the current turn.
+- **Conversations in Git**: the Dashboard's **Sessions** page pushes this solution's chats to a branch of your own repository and pulls them back on another machine — three authentication choices, a branch name that defaults to the local date and time, and a push that never touches the solution's working tree.
 - **Per-model token usage** counted from what each server reported, shown in the Dashboard.
 - **Right-to-left chat rendering**, including mixed Persian/Arabic and English text.
 - **Visual Studio theme integration** for light, dark, and high-contrast environments.
@@ -33,9 +34,19 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **Readable compaction**: a **Compacted** row opens to show what the checkpoint replaced, the structured checkpoint the model was given instead, and that the chat keeps every message; `/compact` writes one on demand.
 - **Agent Skills** with Dashboard management, manual selection and optional model-directed loading on LiteLLM.
 
-This guide describes **1.8.15**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
+This guide describes **1.8.16**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
 
-## Current release — 1.8.15 (2026-11-21)
+## Current release — 1.8.16 (2026-12-12)
+
+Version **1.8.16** adds **Dashboard > Sessions — Conversations in Git**: a page that copies conversations to a branch of a repository you own and reads them back elsewhere. **Test connection** proves the address, the branch and the credentials and lists the repository's branches; **Push** writes the conversations the page lists; **Pull** adds or updates the chats the branch holds. It is a Dashboard page rather than an options page on purpose — applying options must not overwrite a configured repository.
+
+The push runs in a dedicated clone under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync`, so the solution's working tree is never staged or changed. It writes one readable JSON file per conversation under `sessions/` plus `sessions.json`, stages only those, and leaves everything else on the branch alone. An empty **Branch** box means `sessions/yyyy-MM-dd-HH-mm-ss` in local time; a named branch is used as given. A new branch starts with an empty history, an existing one gets one commit on top, and the push is a normal fast-forward — never a force. If the branch moved while the push was being prepared, the page says so instead of overwriting it.
+
+Authentication is one of three, because each sends something different: the **Git credential manager** uses what Git for Windows already stored and keeps no secret here; a **personal access token** is stored DPAPI-protected for the current Windows account and sent as a single Basic header, never inside the repository address; **SSH** uses the key `ssh` already offers, in `BatchMode`. Every command runs with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, so a missing credential fails with a sentence rather than waiting at a prompt that has no window.
+
+A pull matches conversations by id and keeps the newer `UpdatedUtc`, so a local chat that is newer is not replaced; nothing local is deleted, and imports that would exceed a solution's 20 newest conversations are skipped and counted. The page names what a push writes — messages, tool output, attachment previews, plans, added folder paths — before the button is pressed, and a failure opens its own command log with the token and any URL credential redacted.
+
+## Previously — 1.8.15 (2026-11-21)
 
 Version **1.8.15** answers the sentence 1.8.14 left in place: «من امکان دیدن یا کلیک‌کردن داخل تب مرورگر و دسترسی به نشست حساب شما را ندارم». It was true of the old tool, and it is now false for the window the agent opens. **`browser`** drives a real Chromium window — Chrome or Edge — with a profile of its own under `%LOCALAPPDATA%\LiteLLM.VisualStudio\browser`. Sign in once in that window and the session is still there on the next message and after a restart.
 
@@ -105,7 +116,7 @@ Version **1.8.12** is what lets a turn actually run the project and test its ser
 
 Version **1.8.12** also compacts a long conversation the way opencode does. When the prompt size the last response reported, plus an estimate of what has changed since, reaches the model's context window minus a buffer (the larger of 15% of the window and 16 000 tokens, or **Compaction buffer (tokens)** when that leaves room), the older part of the conversation is no longer replaced by a prose summary: it is folded into a structured checkpoint written to opencode's template — objective, requirements, decisions, work state (completed, active, blocked), next move, relevant files, important context — and the newest **Keep beside the checkpoint (tokens)** stay word for word beside it; 15 000 is the opencode default. An existing checkpoint is updated rather than replaced, so a requirement recorded three compactions ago is still in the request, and a reply that ignores the template gets one reminder before the earlier checkpoint is kept. The checkpoint travels as one `user` message wrapping `<conversation-checkpoint>`, in the request copy only — the chat and the saved conversation keep every message — and the message the turn is answering is pinned in front of the kept rounds, so a fold can cost the thread but never the question. A provider that rejects a round as too long no longer ends the turn: the conversation is folded further below the size that was refused and the same round is sent again, up to four times. **`/compact`** on the LiteLLM backend folds the conversation now, sends nothing and leaves the chat idle until the next message; it is also a row in the `/` menu. **Compact automatically** under **Tools > Options > LiteLLM > Context** can be turned off, in which case only `/compact` compacts.
 
-For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.14** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
+For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.16** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
 
 ## Requirements
 
@@ -336,6 +347,19 @@ Saving an active pending/streaming turn preserves its state; interrupted-turn re
 
 **Auto-hide lifecycle fix:** an unpinned chat can hide while its turn continues. Reopening keeps live messages, busy state and approval cards. Hiding never grants permission. Actual tool-window disposal cancels and releases handlers; WPF `Unloaded` does not. Manual IDE verification is still required.
 
+## Conversations in Git
+
+**Dashboard > Sessions** copies conversations to a branch you own and reads them back. The address, branch and authentication are saved with the rest of the settings; a token is kept DPAPI-protected, never in the clear. **Test connection** reads the branch list without writing anything and fills the picker under the branch box.
+
+Git runs in a dedicated clone under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync`, not in your solution, so a push cannot stage or change your working tree. Only `sessions/` and `sessions.json` are written, so a branch that also holds other files keeps them. One readable JSON file per conversation is what makes a branch reviewable in a diff and what lets a pull skip a damaged file instead of failing on the whole branch.
+
+- **Branch:** empty means `sessions/yyyy-MM-dd-HH-mm-ss` in local time. A new name starts empty; an existing one gets one commit on top. There is no force-push: a branch that moved in the meantime is reported and a pull is suggested.
+- **What is pushed:** the conversations listed on the page, with their turn and message counts. Empty conversations are left out, and **Include conversations from every solution on this machine** widens the list beyond the open solution — off by default.
+- **What a pull does:** it adds or updates by id, keeps the newer `UpdatedUtc`, deletes nothing, and skips (with a count) what would exceed the solution's 20 newest conversations.
+- **Authentication:** the Git credential manager (nothing stored here), a personal access token (DPAPI-protected, sent as one header, never in the address), or SSH (the key ssh already offers, `BatchMode`). Every command sets `GIT_TERMINAL_PROMPT=0`, so a missing credential fails instead of hanging.
+- **Plain text:** pushed conversations are readable JSON, including prompts, replies, tool output, attachment previews, plans and added folder paths. The page says so beside the list; treat access to the repository as access to the chats.
+- **The Claude backend is included.** This page works on the stored conversations, so a chat from either backend travels; the list labels each one.
+
 ## Token usage
 
 The Dashboard's model list shows what each model has used, counted from the usage each server reported for its replies: total tokens, the input/output split, the number of turns, and when it was last used. The caption above the list sums every model.
@@ -369,6 +393,7 @@ API keys and MCP secrets are protected with Windows DPAPI for the current Window
 - File editing can be disabled globally or confirmed per edit. MCP tool calls are confirmed per call unless the server's read-only tool and both switches allow otherwise.
 - A stdio MCP server runs as a process on your machine; an HTTP MCP server receives the arguments the assistant sends. No server is started or connected unless you enabled it.
 - Conversation history and the usage ledger are stored locally and should be treated as sensitive because they may contain prompts, responses, file paths, and selected context.
+- Conversations pushed to Git are written as plain JSON — tool output, attachment previews, plans and added folder paths included — so the repository's access policy applies to them from then on. The sync token is DPAPI-protected and never written into the branch or the repository address.
 - Your configured LiteLLM gateway, model provider, MCP servers, and the Claude Code service may retain or process requests according to their own policies. Review those policies before sending confidential source code.
 
 ## Troubleshooting

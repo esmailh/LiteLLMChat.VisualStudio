@@ -63,6 +63,31 @@ public static class CommandExecutor
         }, timeout, cancellationToken, maxOutputChars);
     }
 
+    /// <summary>Runs an executable directly with a small environment override. The conversation sync uses this to
+    /// set <c>GIT_TERMINAL_PROMPT</c>: a process with no console that waits for a credential prompt looks exactly
+    /// like a slow network, and the only thing that ends it is the timeout.</summary>
+    public static Task<CommandExecutionResult> ExecuteFileAsync(
+        string fileName, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout,
+        CancellationToken cancellationToken, IReadOnlyDictionary<string, string>? environment, int maxOutputChars = DefaultMaxOutputChars)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) throw new ArgumentException("An executable is required.", nameof(fileName));
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            Arguments = GitSupport.BuildCommandLine(arguments),
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        if (environment != null)
+            foreach (var pair in environment) startInfo.Environment[pair.Key] = pair.Value;
+        return ExecuteProcessAsync(startInfo, timeout, cancellationToken, maxOutputChars);
+    }
+
     public static Task<CommandExecutionResult> FilterAsync(string executable, string filter, string input, string workingDirectory,
         CancellationToken token)
     {
