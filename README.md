@@ -7,9 +7,9 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete user-facing feature guide,
 
 A native WPF VSIX for chatting with any OpenAI-compatible LiteLLM gateway without leaving Visual Studio. It supports multiple servers, model discovery, streaming, reasoning display, read and edit tools, a browser window the agent drives and stays signed in to, VS Code–style context attachments, project folders a conversation can reach beyond the solution, MCP servers, Agent Skills, a Claude Code backend, diagnostics, DPAPI-protected API keys, and a local conversation history.
 
-## Current release — 1.8.16 (2026-12-12)
+## Current release — 1.8.19 (2026-12-15)
 
-Version **1.8.16** is one page that lets conversations leave this machine without leaving the IDE: **Dashboard > Sessions**, titled **Conversations in Git**. Point it at a repository of your own and **Push** writes the conversations the page lists to a branch; **Pull** reads a branch back on another machine and adds or updates the chats it finds. **Test connection** proves the address, the branch and the credentials and lists the repository's branches first. It is a Dashboard page rather than an options page on purpose — applying options must not overwrite a configured repository, which is the same reason MCP servers and skills already live there.
+Version **1.8.19** is the 1.8.16 code unchanged with the version number raised — no feature or fix differs from 1.8.16 — so the VSIX installer takes it as an update over an already-installed 1.8.16 instead of answering that the extension is already installed. Version **1.8.16** is one page that lets conversations leave this machine without leaving the IDE: **Dashboard > Sessions**, titled **Conversations in Git**. Point it at a repository of your own and **Push** writes the conversations the page lists to a branch; **Pull** reads a branch back on another machine and adds or updates the chats it finds. **Test connection** proves the address, the branch and the credentials and lists the repository's branches first. It is a Dashboard page rather than an options page on purpose — applying options must not overwrite a configured repository, which is the same reason MCP servers and skills already live there.
 
 The push happens in a copy of the repository under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync`, so it never touches the solution's working tree. One readable JSON file per conversation goes under `sessions/`, with `sessions.json` as a manifest, and only those two paths are staged — other files on the branch are left alone. Leave **Branch** empty and a push creates `sessions/yyyy-MM-dd-HH-mm-ss` from the local clock; name a branch and it is used as given. A push onto a new branch starts it with an empty history, so a branch made for today does not inherit the conversations of the branch it replaced; a push onto an existing branch adds one commit on top of it. A push is never forced: if the branch moved while the push was being prepared, the page says so and asks for a pull first. After a push the branch that was written stays in the box, with the sentence that says how to get a new one.
 
@@ -89,7 +89,7 @@ The current installer is **`LiteLLM.VisualStudio.vsix`**. Version numbers are ma
 - Retains the 300000-character maximum; a smaller model can receive a lower estimated allowance after reserving response space and headroom.
 - Includes optional RTK Git-output filtering, local EXE MCP imports, confirmed Git/GitLab workflows, Claude progress/authentication diagnostics and the reliability fixes described below.
 
-**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.16** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
+**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.19** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
 
 ## Requirements
 
@@ -131,7 +131,7 @@ The header and the composer reflow with the pane. Below about 820px the conversa
 - **Verification and safety:** explicit build outcomes, same-round test gating, dispatch-time permission checks, fail-closed approvals and linked-path rejection for workspace file tools.
 - **Session reliability:** saving a running turn no longer cancels it; interrupted-turn recovery occurs on load.
 
-These describe the **1.8.16** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
+These describe the **1.8.19** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
 
 ## Model-aware request budgeting (LiteLLM)
 
