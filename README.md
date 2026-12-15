@@ -7,7 +7,11 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete user-facing feature guide,
 
 A native WPF VSIX for chatting with any OpenAI-compatible LiteLLM gateway without leaving Visual Studio. It supports multiple servers, model discovery, streaming, reasoning display, read and edit tools, a browser window the agent drives and stays signed in to, VS Code–style context attachments, project folders a conversation can reach beyond the solution, MCP servers, Agent Skills, a Claude Code backend, diagnostics, DPAPI-protected API keys, and a local conversation history.
 
-## Current release — 1.8.23 (2026-12-15)
+## Current release — 1.8.24 (2026-12-15)
+
+Version **1.8.24** restores the composer's white caret (`CaretBrush="White"`) so the cursor remains visible in the dark editor field as it was before the composer redesign.
+
+## Previously — 1.8.23 (2026-12-15)
 
 Version **1.8.23** refines the composer toolbar layout: wrapped selector rows now have clear vertical separation instead of touching, and the **Agent** mode selector uses the same sizing, spacing and selector style as the model controls.
 
@@ -107,7 +111,7 @@ The current installer is **`LiteLLM.VisualStudio.vsix`**. Version numbers are ma
 - Retains the 300000-character maximum; a smaller model can receive a lower estimated allowance after reserving response space and headroom.
 - Includes optional RTK Git-output filtering, local EXE MCP imports, confirmed Git/GitLab workflows, Claude progress/authentication diagnostics and the reliability fixes described below.
 
-**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.23** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
+**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.24** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
 
 ## Requirements
 
@@ -149,7 +153,7 @@ The header and the composer reflow with the pane. Below about 820px the conversa
 - **Verification and safety:** explicit build outcomes, same-round test gating, dispatch-time permission checks, fail-closed approvals and linked-path rejection for workspace file tools.
 - **Session reliability:** saving a running turn no longer cancels it; interrupted-turn recovery occurs on load.
 
-These describe the **1.8.23** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
+These describe the **1.8.24** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
 
 ## Model-aware request budgeting (LiteLLM)
 
