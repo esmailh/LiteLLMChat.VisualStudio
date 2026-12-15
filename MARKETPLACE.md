@@ -18,7 +18,7 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **`@` file mentions** that search the solution — and any project folder added to the conversation — as you type and attach the file you pick; connected MCP resources appear in the same list.
 - **`#` tool mentions** that pick which MCP tools a turn may use, and `/` for `/compact`, the connected servers' prompts (or Claude's own commands on the Claude backend).
 - **Workspace tools** for reading, searching, listing, opening, and editing solution files.
-- **A browser the agent drives, with the session it signed in to**: `browser` opens a real Chrome or Edge window on a profile of its own — a Grafana sign-in, a consent screen, a key shown once — and stays signed in between messages. It can read the page, click the link or button by its text, fill a field, and run JavaScript in the page, so the site's own API can be called with the session's cookies while the password never enters the chat. Every action is named on a card first.
+- **A browser the agent drives, with the session it signed in to**: `browser` opens a real Chrome or Edge window on a profile of its own — a Grafana sign-in, a consent screen, a key shown once — and stays signed in between messages. A login form's username and password are remembered locally with Windows DPAPI per exact origin and filled next time; the credentials never enter the chat, transcript, log or tool result. It can read the page, click the link or button by its text, fill a field, and run JavaScript in the page, so the site's own API can be called with the session's cookies while the password never enters the chat. Every action is named on a card first.
 - **Project folders per conversation**: work in another checkout, or a shared library, beside the solution — its files are addressed as `Folder/src/Foo.cs` and the choice is saved with the chat.
 - **Safe editing workflow** with optional confirmation, visible diffs, Undo, and Visual Studio integration.
 - **Automatic build verification** after edits, with errors handed back to the assistant to fix — for any project type — and an optional test run once the build passes.
@@ -35,9 +35,13 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **Agent Skills** with Dashboard management, manual selection and optional model-directed loading on LiteLLM.
 - **Model variants and request overlays**: choose a named variant per conversation from the composer (`default` clears it), define OpenCode-style provider/model/variant settings, headers and bodies per server, and let reasoning-effort variants appear automatically.
 
-This guide describes **1.8.24**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
+This guide describes **1.8.25**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
 
-## Current release — 1.8.24 (2026-12-15)
+## Current release — 1.8.25 (2026-12-15)
+
+Version **1.8.25** lets the agent's browser save the username and password submitted in its own Chromium window and fill them into the login form next time the same origin is visited. Both fields are stored locally with Windows DPAPI for the current account in `%LOCALAPPDATA%\LiteLLM.VisualStudio\browser-credentials.json`; the origin is stored plainly and lookups are exact `scheme://host[:port]` matches. Saved fields are filled only when empty, a different typed username is left alone, and multi-password forms are ignored. The credentials are never written into the chat, transcript, log or tool result — the transcript only names the site — and deleting the credentials file forgets every saved sign-in. Existing session cookies in the persistent browser profile continue to work as before.
+
+## Previously — 1.8.24 (2026-12-15)
 
 Version **1.8.24** restores the composer's white caret (`CaretBrush="White"`) so the cursor remains visible in the dark editor field as it was before the composer redesign.
 
@@ -139,7 +143,7 @@ Version **1.8.12** is what lets a turn actually run the project and test its ser
 
 Version **1.8.12** also compacts a long conversation the way opencode does. When the prompt size the last response reported, plus an estimate of what has changed since, reaches the model's context window minus a buffer (the larger of 15% of the window and 16 000 tokens, or **Compaction buffer (tokens)** when that leaves room), the older part of the conversation is no longer replaced by a prose summary: it is folded into a structured checkpoint written to opencode's template — objective, requirements, decisions, work state (completed, active, blocked), next move, relevant files, important context — and the newest **Keep beside the checkpoint (tokens)** stay word for word beside it; 15 000 is the opencode default. An existing checkpoint is updated rather than replaced, so a requirement recorded three compactions ago is still in the request, and a reply that ignores the template gets one reminder before the earlier checkpoint is kept. The checkpoint travels as one `user` message wrapping `<conversation-checkpoint>`, in the request copy only — the chat and the saved conversation keep every message — and the message the turn is answering is pinned in front of the kept rounds, so a fold can cost the thread but never the question. A provider that rejects a round as too long no longer ends the turn: the conversation is folded further below the size that was refused and the same round is sent again, up to four times. **`/compact`** on the LiteLLM backend folds the conversation now, sends nothing and leaves the chat idle until the next message; it is also a row in the `/` menu. **Compact automatically** under **Tools > Options > LiteLLM > Context** can be turned off, in which case only `/compact` compacts.
 
-For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.24** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
+For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.25** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
 
 ## Requirements
 

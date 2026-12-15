@@ -59,7 +59,8 @@ public static class BrowserTools
                               "statements with an explicit return, and a promise is awaited, so await fetch('/api/...', {credentials:'same-origin'}) " +
                               "calls the site's own API with the signed-in session. Every action answers with the page as it is afterwards. " +
                               "Use it instead of asking the user to click or paste: read the page, press the button, and report what happened. " +
-                              "Never print a password, cookie or token into the chat.",
+                              "A username and password the user types into a login form there are stored for that exact origin with Windows DPAPI and filled on the next visit. " +
+                              "Never ask for, type, read or print a password, cookie or token.",
             ["parameters"] = new JObject
             {
                 ["type"] = "object",

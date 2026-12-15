@@ -19,11 +19,13 @@ public sealed class CdpException : Exception
 }
 
 /// <summary>One attached page. Requests are numbered and answered by number, which is the whole of the correlation the
-/// protocol needs; the events that arrive beside the answers are ignored, because everything this tool waits for — a
-/// page that has loaded, an element that exists — is asked for and read back rather than watched for.</summary>
+/// protocol needs; the events that arrive beside the answers are raised through <see cref="Event"/> because the
+/// credential bridge reports a login form submission that no call is waiting for. Everything else — a page that has
+/// loaded, an element that exists — is asked for and read back rather than watched for.</summary>
 public interface ICdpConnection : IDisposable
 {
     Task<JObject> CallAsync(string method, JObject? parameters, CancellationToken token);
+    event Action<JObject>? Event;
 }
 
 /// <summary>The three plain requests the DevTools endpoint answers without a socket, and the socket itself. This is the
@@ -111,6 +113,8 @@ public sealed class CdpConnection : ICdpConnection
 
     public CdpConnection(string webSocketUrl) => _url = webSocketUrl;
 
+    public event Action<JObject>? Event;
+
     public async Task<JObject> CallAsync(string method, JObject? parameters, CancellationToken token)
     {
         await EnsureConnectedAsync(token).ConfigureAwait(false);
@@ -195,7 +199,17 @@ public sealed class CdpConnection : ICdpConnection
         try { message = JObject.Parse(text); }
         catch (Exception) { return; }
         var id = message["id"];
-        if (id == null || id.Type != JTokenType.Integer) return;   // an event, which nothing here waits for
+        if (id == null || id.Type != JTokenType.Integer)
+        {
+            // A handler must not end the receive loop: one bad event is not the whole connection closing.
+            var method = message["method"];
+            if (method != null && method.Type == JTokenType.String)
+            {
+                try { Event?.Invoke(message); }
+                catch (Exception) { }
+            }
+            return;
+        }
         TaskCompletionSource<JObject>? source;
         lock (_pending)
         {

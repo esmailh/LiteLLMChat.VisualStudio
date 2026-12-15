@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -54,12 +55,16 @@ public sealed class BrowserSession : IBrowserSession
     private readonly BrowserEnvironment _environment;
     private readonly IDevTools _devtools;
     private readonly string _profile;
+    private readonly BrowserCredentialStore _credentials;
     private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
+    private readonly object _noticeLock = new object();
+    private readonly List<string> _notices = new List<string>();
     private readonly TimeSpan _timeout;
     private ICdpConnection? _connection;
     private string _connectionUrl = "";
     private string? _targetId;
     private int _port;
+    private bool _bridgeInstalled;
     private bool _disposed;
 
     /// <param name="environment">The launch and the two file reads, replaced by a test.</param>
@@ -67,14 +72,16 @@ public sealed class BrowserSession : IBrowserSession
     /// <param name="profileDirectory">Where the profile lives, so a test does not have to use the real one.</param>
     /// <param name="timeout">How long a browser gets to report its endpoint, and a page to say it has loaded. Twenty
     /// seconds is long enough for a cold start on a slow profile and short enough that a call does not look hung.</param>
+    /// <param name="credentials">The DPAPI-protected sign-in store; the default sits beside the profile directory.</param>
     public BrowserSession(BrowserEnvironment? environment = null, IDevTools? devtools = null, string? profileDirectory = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null, BrowserCredentialStore? credentials = null)
     {
         _environment = environment ?? new BrowserEnvironment();
         _devtools = devtools ?? new HttpDevTools();
         // Empty is a caller that had no path to give, not a profile at the drive root: both spellings mean the default.
         _profile = string.IsNullOrEmpty(profileDirectory) ? BrowserProfile.Directory() : profileDirectory!;
         _timeout = timeout ?? TimeSpan.FromSeconds(20);
+        _credentials = credentials ?? new BrowserCredentialStore(BrowserCredentialStore.PathForProfile(_profile));
     }
 
     public string Profile => _profile;
@@ -93,6 +100,7 @@ public sealed class BrowserSession : IBrowserSession
             return BrowserPage.Failed("The page could not be loaded: " + refused + ". The address was " + url.AbsoluteUri + ". Check the address, or tell the user it could not be reached.");
 
         var loaded = await WaitForReadyAsync(ct).ConfigureAwait(false);
+        await TryAutoFillAsync(ct).ConfigureAwait(false);
         return await DescribeAsync(loaded
             ? "Opened " + url.AbsoluteUri + "."
             : "Opened " + url.AbsoluteUri + ", but the page did not report itself loaded within " + Seconds(_timeout) + "; what is below is what it had rendered.", ct).ConfigureAwait(false);
@@ -156,9 +164,10 @@ public sealed class BrowserSession : IBrowserSession
         var start = await EnsureRunningAsync(null, token).ConfigureAwait(false);
         if (start != null) return start;
         var target = await EnsureTargetAsync(null, token).ConfigureAwait(false);
-        return target == null
-            ? BrowserPage.Failed("The agent's browser has no page open, so there is nothing to read or act on. Call browser with action open and the address you need.")
-            : null;
+        if (target == null)
+            return BrowserPage.Failed("The agent's browser has no page open, so there is nothing to read or act on. Call browser with action open and the address you need.");
+        await TryAutoFillAsync(token).ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>One action at a time. A page is a single document, and two calls racing on it would mean the second
@@ -257,11 +266,175 @@ public sealed class BrowserSession : IBrowserSession
         {
             Drop();
             _connection = _devtools.Connect(chosen.WebSocketUrl);
+            _connection.Event += OnCdpEvent;
             _connectionUrl = chosen.WebSocketUrl;
+            _bridgeInstalled = false;
         }
         _targetId = chosen.Id;
+        await InstallCredentialBridgeAsync(token).ConfigureAwait(false);
         return chosen;
     }
+
+    /// <summary>Makes the page able to send a submitted login form to the extension and to request a saved sign-in.
+    /// A browser that refuses one of these setup calls still gives a usable page; the missing convenience must not
+    /// make the page itself unreadable.</summary>
+    private async Task InstallCredentialBridgeAsync(CancellationToken token)
+    {
+        if (_bridgeInstalled) return;
+        _bridgeInstalled = true;
+        var source = BrowserScripts.CredentialBridge(BrowserScripts.CaptureBinding, BrowserScripts.FillBinding);
+        // Runtime.enable makes bindingCalled report reliably on every Chromium build, and Page.enable is the usual
+        // precondition for new-document scripts. Events from either domain that are not the bridge are ignored.
+        await TryCredentialSetupAsync(() => Connection().CallAsync("Runtime.enable", new JObject(), token)).ConfigureAwait(false);
+        await TryCredentialSetupAsync(() => Connection().CallAsync("Page.enable", new JObject(), token)).ConfigureAwait(false);
+        await TryCredentialSetupAsync(() => Connection().CallAsync("Runtime.addBinding",
+            new JObject { ["name"] = BrowserScripts.CaptureBinding }, token)).ConfigureAwait(false);
+        await TryCredentialSetupAsync(() => Connection().CallAsync("Runtime.addBinding",
+            new JObject { ["name"] = BrowserScripts.FillBinding }, token)).ConfigureAwait(false);
+        await TryCredentialSetupAsync(() => Connection().CallAsync("Page.addScriptToEvaluateOnNewDocument",
+            new JObject { ["source"] = source }, token)).ConfigureAwait(false);
+        await TryCredentialSetupAsync(() => EvaluateAsync(source, token)).ConfigureAwait(false);
+    }
+
+    private static async Task TryCredentialSetupAsync(Func<Task> call)
+    {
+        try { await call().ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { }
+    }
+
+    private void OnCdpEvent(JObject message)
+    {
+        try
+        {
+            if (Text(message, "method") != "Runtime.bindingCalled") return;
+            if (!(message["params"] is JObject parameters)) return;
+            var name = Text(parameters, "name");
+            var payload = Text(parameters, "payload");
+            if (name == BrowserScripts.CaptureBinding) _ = Task.Run(() => CaptureCredentialAsync(payload));
+            else if (name == BrowserScripts.FillBinding) _ = Task.Run(() => FillFromRequestAsync());
+        }
+        catch (Exception)
+        {
+            // An event is the page talking beside the protocol; nothing it says may end the connection.
+        }
+    }
+
+    /// <summary>The frame's URL comes from the browser protocol, not the page's event payload. A page can call its
+    /// bindings with any string it likes; it cannot make the frame's own URL say another origin. The payload's origin
+    /// is still checked to make sure a navigation did not replace the document between the submission and this call.</summary>
+    private async Task<string> CurrentUrlAsync(CancellationToken token)
+    {
+        var reply = await Connection().CallAsync("Page.getFrameTree", new JObject(), token).ConfigureAwait(false);
+        var frame = (reply["frameTree"] as JObject)?["frame"] as JObject;
+        var url = frame?["url"];
+        return url != null && url.Type == JTokenType.String ? url.Value<string>() ?? "" : "";
+    }
+
+    /// <summary>A submitted login form arrives here, off the model's path. Its values go only into the DPAPI store;
+    /// the transcript gets a sentence with the site, never the username or password.</summary>
+    private async Task CaptureCredentialAsync(string payload)
+    {
+        try
+        {
+            if (!(JObject.Parse(payload) is JObject data)) return;
+            var username = Text(data, "username");
+            var password = Text(data, "password");
+            if (password.Length == 0) return;
+            var payloadOrigin = Text(data, "origin");
+            using (var timeout = new CancellationTokenSource(_timeout))
+            {
+                var currentUrl = await CurrentUrlAsync(timeout.Token).ConfigureAwait(false);
+                if (!BrowserCredentialStore.TryOrigin(currentUrl, out var origin)) return;
+                if (!string.IsNullOrEmpty(payloadOrigin) &&
+                    (!BrowserCredentialStore.TryOrigin(payloadOrigin, out var claimed) ||
+                     !string.Equals(origin, claimed, StringComparison.OrdinalIgnoreCase))) return;
+                if (_credentials.Save(origin, username, password))
+                    AddNotice("Saved the sign-in for " + HostOf(origin) + " encrypted with Windows DPAPI.");
+            }
+        }
+        catch (Exception)
+        {
+            // The exception could describe the payload, which is exactly what must never reach the transcript.
+            AddNotice("The sign-in could not be saved to the local DPAPI credential store.");
+        }
+    }
+
+    /// <summary>The page asked for its saved sign-in after a document loaded or a login form appeared. The origin is
+    /// read from the frame rather than from the request, and the gate keeps the fill from racing the action in
+    /// progress.</summary>
+    private async Task FillFromRequestAsync()
+    {
+        if (_disposed) return;
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_disposed) return;
+                using (var timeout = new CancellationTokenSource(_timeout))
+                {
+                    var currentUrl = await CurrentUrlAsync(timeout.Token).ConfigureAwait(false);
+                    if (!BrowserCredentialStore.TryOrigin(currentUrl, out var origin)) return;
+                    var credential = _credentials.Find(origin);
+                    if (credential == null) return;
+                    var answer = await EvaluateObjectAsync(
+                        BrowserScripts.AutoFill(credential.Origin, credential.Username, credential.Password), timeout.Token).ConfigureAwait(false);
+                    if (Filled(answer)) AddNotice("Filled the saved sign-in for " + HostOf(credential.Origin) + ".");
+                }
+            }
+            finally { _gate.Release(); }
+        }
+        catch (Exception)
+        {
+            // A page that navigated before the answer arrived has nothing to fill; the next document asks again.
+        }
+    }
+
+    private async Task TryAutoFillAsync(CancellationToken token)
+    {
+        try
+        {
+            var currentUrl = await CurrentUrlAsync(token).ConfigureAwait(false);
+            if (!BrowserCredentialStore.TryOrigin(currentUrl, out var origin)) return;
+            var credential = _credentials.Find(origin);
+            if (credential == null) return;
+            var answer = await EvaluateObjectAsync(
+                BrowserScripts.AutoFill(credential.Origin, credential.Username, credential.Password), token).ConfigureAwait(false);
+            if (Filled(answer)) AddNotice("Filled the saved sign-in for " + HostOf(credential.Origin) + ".");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            // An action that opened or prepared a page does not fail because its login form could not be filled.
+        }
+    }
+
+    private static bool Filled(JObject? answer)
+    {
+        var value = answer?["filled"];
+        return value != null && value.Type == JTokenType.Boolean && value.Value<bool>();
+    }
+
+    private void AddNotice(string notice)
+    {
+        if (string.IsNullOrEmpty(notice)) return;
+        lock (_noticeLock) _notices.Add(notice);
+    }
+
+    private string DrainNotices()
+    {
+        lock (_noticeLock)
+        {
+            if (_notices.Count == 0) return "";
+            var text = string.Join("\n", _notices);
+            _notices.Clear();
+            return text;
+        }
+    }
+
+    private static string HostOf(string address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Host.Length > 0 ? uri.Host : address;
 
     /// <summary>Waits until the document says it is complete, then gives the first render a moment: a single-page app
     /// reports "complete" while its shell is still empty, and reading it then is reading the wrong page.</summary>
@@ -296,13 +469,15 @@ public sealed class BrowserSession : IBrowserSession
         if (value is not JObject page)
             return BrowserPage.Failed("The page did not describe itself, so nothing could be read from it. It may have been closed; call browser with action read to try again.");
         var clipped = page["clipped"];
+        var notices = DrainNotices();
+        var fullNote = note.Length == 0 ? notices : notices.Length == 0 ? note : note + "\n" + notices;
         return new BrowserPage
         {
             Url = Text(page, "url"),
             Title = Text(page, "title"),
             Text = Text(page, "text"),
             Clipped = clipped != null && clipped.Type == JTokenType.Boolean && clipped.Value<bool>(),
-            Note = note
+            Note = fullNote
         };
     }
 
@@ -338,6 +513,11 @@ public sealed class BrowserSession : IBrowserSession
         _connection = null;
         _connectionUrl = "";
         _targetId = null;
+        _bridgeInstalled = false;
+        if (connection != null)
+        {
+            try { connection.Event -= OnCdpEvent; } catch (Exception) { }
+        }
         try { connection?.Dispose(); } catch (Exception) { }
     }
 

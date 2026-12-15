@@ -161,6 +161,42 @@ public sealed class BrowserScriptsTests
     }
 
     [Fact]
+    public void CredentialBridge_NamesBothBindingsAndOnlyTreatsOnePasswordFieldAsALogin()
+    {
+        var script = BrowserScripts.CredentialBridge("save-name", "fill-name");
+
+        Assert.Contains(BrowserScripts.Literal("save-name"), script, System.StringComparison.Ordinal);
+        Assert.Contains(BrowserScripts.Literal("fill-name"), script, System.StringComparison.Ordinal);
+        Assert.Contains("window.__liteLlmCredentialBridge", script, System.StringComparison.Ordinal);
+        Assert.Contains("passwords().length!==1", script, System.StringComparison.Ordinal);
+        Assert.Contains("window[saveName](JSON.stringify", script, System.StringComparison.Ordinal);
+        Assert.Contains("window[fillName](JSON.stringify", script, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("__SAVE__", script, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("__FILL__", script, System.StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AutoFill_ChecksTheOriginAndEscapesBothCredentials()
+    {
+        var origin = "https://example.com";
+        var username = "a\"b\\c";
+        var password = "p'w\nd";
+
+        var script = BrowserScripts.AutoFill(origin, username, password);
+
+        Assert.StartsWith("(function(){", script, System.StringComparison.Ordinal);
+        Assert.Contains("window.location.origin!==expected", script, System.StringComparison.Ordinal);
+        Assert.Contains(BrowserScripts.Literal(origin), script, System.StringComparison.Ordinal);
+        Assert.Contains(BrowserScripts.Literal(username), script, System.StringComparison.Ordinal);
+        Assert.Contains(BrowserScripts.Literal(password), script, System.StringComparison.Ordinal);
+        Assert.Contains("dispatchEvent(new Event('input'", script, System.StringComparison.Ordinal);
+        Assert.Contains("another username is already entered", script, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("__ORIGIN__", script, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("__USERNAME__", script, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("__PASSWORD__", script, System.StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Literal_IsAQuotedJavaScriptString()
     {
         Assert.Equal("\"a\\\"b\"", BrowserScripts.Literal("a\"b"));

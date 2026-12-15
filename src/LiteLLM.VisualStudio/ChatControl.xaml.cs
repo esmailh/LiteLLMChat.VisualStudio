@@ -1303,7 +1303,7 @@ public partial class ChatControl : UserControl, IAgentView
         });
         body.Children.Add(new TextBlock
         {
-            Text = "It is the agent's own browser window: a separate profile from your normal browser, kept between turns so a sign-in done there stays signed in. It can read and act on that page and on nothing else.",
+            Text = "It is the agent's own browser window: a separate profile from your normal browser, kept between turns so a sign-in done there stays signed in. A username and password you enter on a login form are stored for that site with Windows DPAPI and filled next time. It can read and act on that page and on nothing else.",
             Style = (Style)FindResource("Caption"),
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 4, 0, 0)

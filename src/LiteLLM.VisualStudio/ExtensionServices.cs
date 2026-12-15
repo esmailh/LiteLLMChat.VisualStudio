@@ -38,7 +38,9 @@ internal sealed class ExtensionServices : IDisposable
     internal BackgroundShells Shells { get; } = new BackgroundShells();
     /// <summary>The browser the agent drives. Owned here rather than by the window because the session outlives a turn
     /// and a conversation: the profile is the sign-in, and a chat that swapped it for another window's would lose it.
-    /// Nothing starts until a browser tool is called, and disposing this drops the socket, never the window.</summary>
+    /// The session also owns the page bridge that saves a submitted login form into the DPAPI store beside the profile
+    /// and fills it on the same origin later. Nothing starts until a browser tool is called, and disposing this drops
+    /// the socket, never the window.</summary>
     internal BrowserSession Browser { get; } = new BrowserSession();
     internal event EventHandler? ModelsChanged;
     internal event EventHandler? SessionsChanged;

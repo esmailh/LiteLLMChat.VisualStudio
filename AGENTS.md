@@ -276,6 +276,18 @@ use. It is the answer to opencode's `bash`-opening-a-browser, given a protocol i
   browses in — Chromium holds one profile per directory. Driving the user's own profile was refused: it is locked
   while their Chrome runs, and reaching into it would expose every site they are signed in to, not the one page this
   turn was given.
+- **Saved sign-in is DPAPI-protected per origin.** `BrowserCredentialStore` keeps submitted login-form credentials in
+  `%LOCALAPPDATA%\LiteLLM.VisualStudio\browser-credentials.json` with both username and password DPAPI-protected for
+  the current Windows account and only the canonical `scheme://host[:port]` origin in plain text. A login form is one
+  visible, editable password field with a candidate username field; multi-password, registration and password-change
+  forms are left alone. `BrowserScripts.CredentialBridge` is installed through `Runtime.addBinding` and
+  `Page.addScriptToEvaluateOnNewDocument`, and `BrowserSession` reads the frame URL with `Page.getFrameTree` rather
+  than trusting a page-supplied origin, so a page cannot request or forge another origin's entry. Capture happens on
+  submit, button click or Enter; fill happens for an exact origin, only into empty fields and never over a different
+  typed username. Neither a credential nor an exception message that could describe one reaches the transcript, log
+  or tool result — only the site's host — and deleting the JSON file forgets every saved sign-in. Protocol events are
+  raised through `ICdpConnection.Event`, and session work started by an event runs off the receive loop so a protocol
+  call cannot deadlock the socket.
 - **Port 0, and the file that names it.** The browser picks a free port and writes it, with its browser-level socket
   path, to `DevToolsActivePort` in the profile. `DevToolsEndpoint` parses it, builds `/json/version`, `/json/list` and
   `/json/new`, and decides which target a call means — the tab this session was driving, then the address it asked
@@ -318,9 +330,10 @@ use. It is the answer to opencode's `bash`-opening-a-browser, given a protocol i
   the same decision as running a command. `ExtensionServices.Browser` owns the one session, and `Dispose` drops the
   socket and never the window — closing Visual Studio must not close a browser the user is working in.
 - **The prompt carries the rules, the result carries the facts.** `AgentPrompt` says what the browser is for, that the
-  sign-in done in it is kept, that `script` is how the session is used, and that a password, cookie or token never
-  goes into the chat. `/compact` and the rest of the loop are untouched; nothing about the browser is stored in a
-  session.
+  sign-in done in it is kept, that a submitted login form is saved with Windows DPAPI for that exact origin and filled
+  next time, that `script` is how the session is used, and that the model must never ask for, type, read or print a
+  password, cookie or token. `/compact` and the rest of the loop are untouched; nothing about the browser is stored in
+  a session.
 - **The Claude backend is not this tool.** The CLI runs its own harness and its own tools; `browser` is LiteLLM-only
   in the same way every other built-in tool is.
 

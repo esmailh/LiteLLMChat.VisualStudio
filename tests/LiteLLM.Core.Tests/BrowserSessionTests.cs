@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteLLM.Core;
@@ -226,6 +227,192 @@ public sealed class BrowserSessionTests
         Assert.Contains("did not report itself loaded", page.Note, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task SubmittedLoginForm_IsSavedWithDpapiAndReportedWithoutTheSecrets()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            var devtools = Running(new JObject { ["ok"] = true });
+            using var session = Ready(devtools, credentials);
+            Assert.True((await session.ReadAsync(CancellationToken.None)).Ok);
+
+            devtools.Connection.RaiseBinding(BrowserScripts.CaptureBinding, new JObject
+            {
+                ["origin"] = "https://example.com",
+                ["username"] = "ada@example.com",
+                ["password"] = "secret-password"
+            }.ToString());
+            await WaitUntilAsync(() => credentials.Find("https://example.com") != null);
+            await Task.Delay(50);
+
+            var saved = credentials.Find("https://example.com");
+            Assert.NotNull(saved);
+            Assert.Equal("ada@example.com", saved!.Username);
+            Assert.Equal("secret-password", saved.Password);
+            var file = File.ReadAllText(credentials.FilePath);
+            Assert.DoesNotContain("ada@example.com", file, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret-password", file, StringComparison.Ordinal);
+
+            var page = await session.ReadAsync(CancellationToken.None);
+            Assert.Contains("Saved the sign-in for example.com", page.Note, StringComparison.Ordinal);
+            Assert.DoesNotContain("ada@example.com", page.Note, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret-password", page.Note, StringComparison.Ordinal);
+        }
+        finally { Cleanup(directory); }
+    }
+
+    [Fact]
+    public async Task Open_FillsTheSavedSignInForTheSameOriginAndSaysSo()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            credentials.Save("https://example.com", "ada@example.com", "secret-password");
+            var launch = new FakeLaunch { WritesPortFile = true };
+            var devtools = new FakeDevTools { List = PageList("https://example.com/login") };
+            using var session = new BrowserSession(launch.Environment(), devtools, Profile, TimeSpan.FromMilliseconds(400), credentials);
+
+            var page = await session.OpenAsync(new Uri("https://example.com/login"), CancellationToken.None);
+
+            Assert.True(page.Ok);
+            Assert.Contains(devtools.Connection.Calls, call =>
+                call.Method == "Runtime.evaluate" &&
+                Expression(call).IndexOf("var expected=", StringComparison.Ordinal) >= 0 &&
+                Expression(call).IndexOf(BrowserScripts.Literal("ada@example.com"), StringComparison.Ordinal) >= 0);
+            Assert.Contains("Filled the saved sign-in for example.com", page.Note, StringComparison.Ordinal);
+            Assert.DoesNotContain("ada@example.com", page.Note, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret-password", page.Note, StringComparison.Ordinal);
+        }
+        finally { Cleanup(directory); }
+    }
+
+    [Fact]
+    public async Task Open_DoesNotOfferOneOriginsSavedSignInToAnotherOrigin()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            credentials.Save("https://example.com", "ada@example.com", "secret-password");
+            var launch = new FakeLaunch { WritesPortFile = true };
+            var devtools = new FakeDevTools { List = PageList("https://other.example/login") };
+            devtools.Connection.CurrentUrl = "https://other.example/login";
+            using var session = new BrowserSession(launch.Environment(), devtools, Profile, TimeSpan.FromMilliseconds(400), credentials);
+
+            var page = await session.OpenAsync(new Uri("https://other.example/login"), CancellationToken.None);
+
+            Assert.True(page.Ok);
+            Assert.DoesNotContain(devtools.Connection.Calls, call =>
+                Expression(call).IndexOf("var expected=", StringComparison.Ordinal) >= 0);
+        }
+        finally { Cleanup(directory); }
+    }
+
+    [Fact]
+    public async Task FillRequest_UsesTheFrameOriginInsteadOfAPageSuppliedOne()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            credentials.Save("https://example.com", "ada@example.com", "secret-password");
+            var devtools = Running(new JObject { ["ok"] = true });
+            devtools.Connection.CurrentUrl = "https://other.example/login";
+            using var session = Ready(devtools, credentials);
+            Assert.True((await session.ReadAsync(CancellationToken.None)).Ok);
+
+            devtools.Connection.CurrentUrl = "https://example.com/login";
+            devtools.Connection.RaiseBinding(BrowserScripts.FillBinding, new JObject
+            {
+                ["origin"] = "https://evil.example",
+                ["url"] = "https://evil.example/login"
+            }.ToString());
+            await WaitUntilAsync(() => devtools.Connection.Calls.Any(call =>
+                Expression(call).IndexOf("var expected=", StringComparison.Ordinal) >= 0));
+
+            Assert.Contains(devtools.Connection.Calls, call =>
+                Expression(call).IndexOf(BrowserScripts.Literal("https://example.com"), StringComparison.Ordinal) >= 0);
+        }
+        finally { Cleanup(directory); }
+    }
+
+    [Fact]
+    public async Task FillRequest_ForAnotherOriginsSignInFillsNothing()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            credentials.Save("https://example.com", "ada@example.com", "secret-password");
+            var devtools = Running(new JObject { ["ok"] = true });
+            devtools.Connection.CurrentUrl = "https://evil.example/login";
+            using var session = Ready(devtools, credentials);
+            Assert.True((await session.ReadAsync(CancellationToken.None)).Ok);
+            var framesBefore = devtools.Connection.Calls.FindAll(call => call.Method == "Page.getFrameTree").Count;
+
+            devtools.Connection.RaiseBinding(BrowserScripts.FillBinding,
+                new JObject { ["origin"] = "https://example.com" }.ToString());
+            await WaitUntilAsync(() => devtools.Connection.Calls.FindAll(call => call.Method == "Page.getFrameTree").Count > framesBefore);
+            await Task.Delay(50);
+
+            Assert.DoesNotContain(devtools.Connection.Calls, call =>
+                Expression(call).IndexOf("var expected=", StringComparison.Ordinal) >= 0);
+        }
+        finally { Cleanup(directory); }
+    }
+
+    [Fact]
+    public async Task Capture_IgnoresAPayloadWhoseOriginDoesNotMatchTheFrame()
+    {
+        var directory = TempDirectory();
+        var credentials = new BrowserCredentialStore(Path.Combine(directory, "browser-credentials.json"));
+        try
+        {
+            var devtools = Running(new JObject { ["ok"] = true });
+            using var session = Ready(devtools, credentials);
+            Assert.True((await session.ReadAsync(CancellationToken.None)).Ok);
+            var framesBefore = devtools.Connection.Calls.FindAll(call => call.Method == "Page.getFrameTree").Count;
+
+            devtools.Connection.RaiseBinding(BrowserScripts.CaptureBinding, new JObject
+            {
+                ["origin"] = "https://bank.example",
+                ["username"] = "ada",
+                ["password"] = "secret"
+            }.ToString());
+            await WaitUntilAsync(() => devtools.Connection.Calls.FindAll(call => call.Method == "Page.getFrameTree").Count > framesBefore);
+            await Task.Delay(50);
+
+            Assert.Null(credentials.Find("https://bank.example"));
+            Assert.Null(credentials.Find("https://example.com"));
+        }
+        finally { Cleanup(directory); }
+    }
+
+    private static string Expression((string Method, JObject? Parameters) call) =>
+        (string?)call.Parameters?["expression"] ?? "";
+
+    private static string TempDirectory() =>
+        Path.Combine(Path.GetTempPath(), "litellm-browser-session-" + Guid.NewGuid().ToString("N"));
+
+    private static void Cleanup(string directory)
+    {
+        try { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+        catch (Exception) { }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var i = 0; i < 100; i++)
+        {
+            if (condition()) return;
+            await Task.Delay(20);
+        }
+        Assert.True(condition(), "the expected browser side effect did not happen in time");
+    }
+
     private static FakeDevTools Running(JObject answer, string scriptValue = "")
     {
         var devtools = new FakeDevTools { List = PageList("https://example.com/login") };
@@ -235,11 +422,11 @@ public sealed class BrowserSessionTests
         return devtools;
     }
 
-    private static BrowserSession Ready(FakeDevTools devtools)
+    private static BrowserSession Ready(FakeDevTools devtools, BrowserCredentialStore? credentials = null)
     {
         var launch = new FakeLaunch();
         launch.Files[DevToolsEndpoint.PortFile(Profile)] = "50001\n/devtools/browser/abc";
-        return new BrowserSession(launch.Environment(), devtools, Profile, TimeSpan.FromMilliseconds(400));
+        return new BrowserSession(launch.Environment(), devtools, Profile, TimeSpan.FromMilliseconds(400), credentials);
     }
 
     private static JArray PageList(string url) => new JArray(new JObject
@@ -314,12 +501,32 @@ public sealed class BrowserSessionTests
         public JObject ClickReply { get; set; } = new JObject();
         public JObject ScriptReply { get; set; } = new JObject();
         public string ReadyState { get; set; } = "complete";
+        public string CurrentUrl { get; set; } = "https://example.com/login";
         public string? Exception { get; set; }
+        public event Action<JObject>? Event;
+
+        public void RaiseBinding(string name, string payload) =>
+            Event?.Invoke(new JObject
+            {
+                ["method"] = "Runtime.bindingCalled",
+                ["params"] = new JObject { ["name"] = name, ["payload"] = payload }
+            });
 
         public Task<JObject> CallAsync(string method, JObject? parameters, CancellationToken token)
         {
             Calls.Add((method, parameters));
             if (method == "Page.navigate") return Task.FromResult(NavigateReply);
+            if (method == "Runtime.enable" || method == "Page.enable" || method == "Runtime.addBinding" ||
+                method == "Page.addScriptToEvaluateOnNewDocument")
+                return Task.FromResult(new JObject());
+            if (method == "Page.getFrameTree")
+                return Task.FromResult(new JObject
+                {
+                    ["frameTree"] = new JObject
+                    {
+                        ["frame"] = new JObject { ["id"] = "A1", ["url"] = CurrentUrl }
+                    }
+                });
             var expression = (string?)parameters?["expression"] ?? "";
             if (Exception != null)
                 return Task.FromResult(new JObject
@@ -333,6 +540,8 @@ public sealed class BrowserSessionTests
             if (expression == "document.readyState") return Value(ReadyState);
             if (expression == BrowserScripts.Read) return Value(Page());
             if (expression.Contains("function depth")) return Value(ClickReply);
+            if (expression.Contains("var expected="))
+                return Value(new JObject { ["ok"] = true, ["filled"] = true });
             if (expression.Contains("getOwnPropertyDescriptor"))
                 return Value(new JObject { ["ok"] = true, ["what"] = "input \"#user\" filled with 5 characters" });
             return Value(ScriptReply);

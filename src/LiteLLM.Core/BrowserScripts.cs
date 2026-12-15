@@ -27,7 +27,7 @@ public static class BrowserScripts
     /// <summary>What a page says about itself: where it is after any redirect, its title, and its visible text. The
     /// slice happens in the page because sending a megabyte back to be cut here is the expensive way round.</summary>
     public static readonly string Read =
-        "(function(){var b=document.body;var t=b?b.innerText:'';return{url:String(location.href),title:String(document.title)," +
+        "(function(){var b=document.body;var t=b?b.innerText:'';return{url:window.location.href,title:String(document.title)," +
         "text:t.slice(0," + MaxTextChars.ToString() + "),clipped:t.length>" + MaxTextChars.ToString() + "}})()";
 
     /// <summary>Clicks something. The target is a CSS selector when the page can read it as one, and otherwise the
@@ -47,6 +47,113 @@ public static class BrowserScripts
             // an ordinary character, and in a single-quoted literal it silently ends the string and turns the whole
             // call into a syntax error the page reports about the tool rather than about the field.
             .Replace("__NO_ELEMENT__", Literal("No element matched that selector, so nothing was filled. Pass the CSS selector of the field."));
+
+    /// <summary>The CDP binding names the page calls. The capture binding carries credentials entered in a login form;
+    /// the fill binding asks the extension whether it has a saved sign-in for this origin.</summary>
+    public const string CaptureBinding = "__litellmSaveSignIn";
+    public const string FillBinding = "__litellmRequestSignIn";
+
+    /// <summary>Installed in every document of the agent's browser. It watches login forms for a submission and sends
+    /// the username and password through the DevTools binding — never through the page's own storage, and never back
+    /// to the model — and asks for the saved sign-in when a login form first appears. Only a form with one visible
+    /// password field is treated as a login form, so a registration or password-change form with several fields is
+    /// left alone.</summary>
+    public static string CredentialBridge(string captureBinding, string fillBinding)
+    {
+        var script = "(function(){" +
+        "if(window.__liteLlmCredentialBridge)return;window.__liteLlmCredentialBridge=true;" +
+        "var saveName=__SAVE__,fillName=__FILL__;" +
+        "var lastSent='';" +
+        "function visible(el){if(!el||el.disabled||el.readOnly)return false;" +
+        "var r=el.getBoundingClientRect();if(r.width<=0&&r.height<=0)return false;" +
+        "var s=getComputedStyle(el);return s.visibility!=='hidden'&&s.display!=='none'}" +
+        "function passwords(){var all=document.querySelectorAll('input[type=\"password\"]'),out=[];" +
+        "for(var i=0;i<all.length;i++)if(visible(all[i]))out.push(all[i]);return out}" +
+        "function usernameFor(pass){var scope=pass.form||(pass.closest?pass.closest('form'):null)||document;" +
+        "var all=scope.querySelectorAll('input'),best=null,bestScore=-1;" +
+        "for(var i=0;i<all.length;i++){var el=all[i];if(el===pass||!visible(el))continue;" +
+        "var type=String(el.type||'text').toLowerCase();" +
+        "if(type==='password'||type==='hidden'||type==='submit'||type==='button'||type==='reset'||" +
+        "type==='checkbox'||type==='radio'||type==='file'||type==='search')continue;" +
+        "var ac=String(el.autocomplete||'').toLowerCase();" +
+        "var hay=(String(el.name||'')+' '+String(el.id||'')+' '+ac+' '+String(el.placeholder||'')).toLowerCase();" +
+        "var score=0;if(ac.indexOf('username')>=0||ac.indexOf('email')>=0)score+=10;" +
+        "if(type==='email')score+=8;" +
+        "if(hay.indexOf('user')>=0||hay.indexOf('email')>=0||hay.indexOf('login')>=0||hay.indexOf('account')>=0)score+=4;" +
+        "if(el.compareDocumentPosition&&(el.compareDocumentPosition(pass)&4))score+=20;" +
+        "if(score>bestScore){best=el;bestScore=score}}return best}" +
+        "function send(){try{if(typeof window[saveName]!=='function')return;" +
+        "var list=passwords();if(list.length!==1)return;var pass=list[0];var p=String(pass.value||'');if(!p)return;" +
+        "var user=usernameFor(pass),u=user?String(user.value||''):'';" +
+        "var key=window.location.origin+'\\n'+u+'\\n'+p;if(lastSent===key)return;lastSent=key;" +
+        "window[saveName](JSON.stringify({origin:window.location.origin,url:window.location.href,username:u,password:p}));" +
+        "}catch(e){}}" +
+        "document.addEventListener('input',function(e){if(e&&e.target&&String(e.target.type||'').toLowerCase()==='password')lastSent=''},true);" +
+        "document.addEventListener('submit',function(){send()},true);" +
+        "document.addEventListener('click',function(e){var t=e.target;while(t&&t!==document){" +
+        "var tag=String(t.tagName||'').toUpperCase(),type=String(t.type||'').toLowerCase();" +
+        "if(tag==='BUTTON'||(tag==='INPUT'&&(type==='submit'||type==='button'))||(t.getAttribute&&t.getAttribute('role')==='button')){" +
+        "setTimeout(send,0);break}t=t.parentElement}},true);" +
+        "document.addEventListener('keydown',function(e){if(e&&e.key==='Enter')setTimeout(send,0)},true);" +
+        "var fillRequested=false,observer=null;" +
+        "function requestFill(){if(fillRequested)return;try{if(typeof window[fillName]!=='function')return;" +
+        "if(passwords().length!==1)return;fillRequested=true;" +
+        "if(observer){observer.disconnect();observer=null}" +
+        "window[fillName](JSON.stringify({origin:window.location.origin,url:window.location.href}));}catch(e){}}" +
+        "setTimeout(requestFill,120);document.addEventListener('DOMContentLoaded',requestFill,true);" +
+        "window.addEventListener('load',requestFill,true);" +
+        "try{observer=new MutationObserver(function(){if(!fillRequested)requestFill()});" +
+        "if(document.documentElement)observer.observe(document.documentElement,{childList:true,subtree:true})}catch(e){}" +
+        "})()";
+        return script
+            .Replace("__SAVE__", Literal(captureBinding))
+            .Replace("__FILL__", Literal(fillBinding));
+    }
+
+    /// <summary>Fills the saved sign-in into the login form in the current document. It refuses when the document's
+    /// origin no longer matches the credential's, and it fills only empty fields: a username the user has already
+    /// typed is never replaced, and a different username stops the password from being filled too.</summary>
+    public static string AutoFill(string origin, string username, string password)
+    {
+        var script = "(function(){" +
+        "var expected=__ORIGIN__;if(window.location.origin!==expected)return{ok:false,filled:false,error:'origin changed'};" +
+        "var storedUser=__USERNAME__,storedPass=__PASSWORD__;" +
+        "function visible(el){if(!el||el.disabled||el.readOnly)return false;" +
+        "var r=el.getBoundingClientRect();if(r.width<=0&&r.height<=0)return false;" +
+        "var s=getComputedStyle(el);return s.visibility!=='hidden'&&s.display!=='none'}" +
+        "function passwords(){var all=document.querySelectorAll('input[type=\"password\"]'),out=[];" +
+        "for(var i=0;i<all.length;i++)if(visible(all[i]))out.push(all[i]);return out}" +
+        "function usernameFor(pass){var scope=pass.form||(pass.closest?pass.closest('form'):null)||document;" +
+        "var all=scope.querySelectorAll('input'),best=null,bestScore=-1;" +
+        "for(var i=0;i<all.length;i++){var el=all[i];if(el===pass||!visible(el))continue;" +
+        "var type=String(el.type||'text').toLowerCase();" +
+        "if(type==='password'||type==='hidden'||type==='submit'||type==='button'||type==='reset'||" +
+        "type==='checkbox'||type==='radio'||type==='file'||type==='search')continue;" +
+        "var ac=String(el.autocomplete||'').toLowerCase();" +
+        "var hay=(String(el.name||'')+' '+String(el.id||'')+' '+ac+' '+String(el.placeholder||'')).toLowerCase();" +
+        "var score=0;if(ac.indexOf('username')>=0||ac.indexOf('email')>=0)score+=10;" +
+        "if(type==='email')score+=8;" +
+        "if(hay.indexOf('user')>=0||hay.indexOf('email')>=0||hay.indexOf('login')>=0||hay.indexOf('account')>=0)score+=4;" +
+        "if(el.compareDocumentPosition&&(el.compareDocumentPosition(pass)&4))score+=20;" +
+        "if(score>bestScore){best=el;bestScore=score}}return best}" +
+        "function setValue(el,v){var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" +
+        "var d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(el,v);else el.value=v;" +
+        "try{el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))}catch(e){}}" +
+        "var list=passwords();if(list.length!==1)return{ok:true,filled:false,reason:'no single visible password field'};" +
+        "var pass=list[0],user=usernameFor(pass);" +
+        "var userNow=user?String(user.value||''):'',passNow=String(pass.value||'');" +
+        "var userFilled=false,passFilled=false;" +
+        "if(user&&storedUser){if(!userNow){if(!passNow||passNow===storedPass){setValue(user,storedUser);userFilled=true;userNow=storedUser}}" +
+        "else if(userNow!==storedUser)return{ok:true,filled:false,reason:'another username is already entered'}}" +
+        "if(!passNow){if(user&&userNow&&userNow!==storedUser)return{ok:true,filled:userFilled,reason:'another username is already entered'};" +
+        "setValue(pass,storedPass);passFilled=true}" +
+        "return{ok:true,filled:userFilled||passFilled,username:userFilled,password:passFilled}" +
+        "})()";
+        return script
+            .Replace("__ORIGIN__", Literal(origin))
+            .Replace("__USERNAME__", Literal(username))
+            .Replace("__PASSWORD__", Literal(password));
+    }
 
     /// <summary>Runs the model's own JavaScript in the page. This is what makes a signed-in session usable rather than
     /// merely visible: <c>fetch('/api/…')</c> from inside the page carries the session's cookies even when they are
