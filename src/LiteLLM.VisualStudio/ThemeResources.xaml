@@ -167,20 +167,93 @@
        unreadable on a light theme's list. Both states come from the shell's own list-row pair instead. -->
   <Style TargetType="ComboBoxItem">
     <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListItemTextBrushKey}}"/>
-    <Setter Property="Padding" Value="7,4"/>
+    <Setter Property="Padding" Value="8,5"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
-      <Border x:Name="Bd" Background="Transparent" CornerRadius="2" Margin="1" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True"><ContentPresenter/></Border>
+      <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="4" Margin="2,1" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True"><ContentPresenter/></Border>
       <ControlTemplate.Triggers>
         <Trigger Property="IsHighlighted" Value="True">
           <Setter TargetName="Bd" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListItemBackgroundHoverBrushKey}}"/>
           <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListItemBorderHoverBrushKey}}"/>
-          <Setter TargetName="Bd" Property="BorderThickness" Value="1"/>
           <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListItemTextHoverBrushKey}}"/>
         </Trigger>
         <Trigger Property="IsSelected" Value="True">
           <Setter TargetName="Bd" Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundSelectedBrushKey}}"/>
           <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemTextSelectedBrushKey}}"/>
         </Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- The composer's selectors are pill-shaped tool controls with a leading glyph, a quiet border and a chevron.
+       A keyed style is used instead of the implicit one because VsTheme adopts the shell's stock ComboBox style
+       where it is published, and this shape is deliberately the composer's own. The popup drops upward because the
+       composer sits at the bottom of the tool window. -->
+  <Style x:Key="ComposerSelect" TargetType="ComboBox">
+    <Setter Property="MinHeight" Value="30"/>
+    <Setter Property="Height" Value="30"/>
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxTextBrushKey}}"/>
+    <Setter Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBackgroundBrushKey}}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderBrushKey}}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+      <Grid>
+        <ToggleButton x:Name="Toggle" Focusable="False" ClickMode="Press"
+                      Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+          <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="Chrome" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" SnapsToDevicePixels="True"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBackgroundHoverBrushKey}}"/>
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderHoverBrushKey}}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderFocusedBrushKey}}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate></ToggleButton.Template>
+        </ToggleButton>
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock x:Name="Glyph" Grid.Column="0" Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="12" Margin="9,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                     Foreground="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphBrushKey}}"/>
+          <ContentPresenter x:Name="ContentSite" Grid.Column="1" Margin="6,0,4,0" VerticalAlignment="Center" HorizontalAlignment="Stretch" IsHitTestVisible="False"
+                            Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
+          <TextBox x:Name="PART_EditableTextBox" Grid.Column="1" Margin="6,0,4,0" Padding="0" MinHeight="0" VerticalAlignment="Center" Style="{x:Null}"
+                   Visibility="Hidden" Focusable="True" Background="Transparent" BorderThickness="0"
+                   Foreground="{TemplateBinding Foreground}" CaretBrush="{TemplateBinding Foreground}"
+                   SelectionBrush="{DynamicResource SelectionBrush}" SelectionTextBrush="{DynamicResource SelectionTextBrush}"
+                   IsReadOnly="{TemplateBinding IsReadOnly}">
+            <TextBox.Template><ControlTemplate TargetType="TextBox">
+              <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+            </ControlTemplate></TextBox.Template>
+          </TextBox>
+          <Path x:Name="Arrow" Grid.Column="2" Margin="0,0,9,0" VerticalAlignment="Center" IsHitTestVisible="False" Data="M 0,0 L 4,4 L 8,0"
+                Stroke="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphBrushKey}}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        </Grid>
+        <Popup x:Name="PART_Popup" Placement="Top" VerticalOffset="-4" AllowsTransparency="True" Focusable="False" IsOpen="{TemplateBinding IsDropDownOpen}">
+          <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}" Padding="3"
+                  Background="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListBackgroundBrushKey}}"
+                  BorderBrush="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListBorderBrushKey}}" BorderThickness="1" CornerRadius="6" SnapsToDevicePixels="True">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+            </ScrollViewer>
+          </Border>
+        </Popup>
+      </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsEditable" Value="True">
+          <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible"/>
+          <Setter TargetName="ContentSite" Property="Visibility" Value="Collapsed"/>
+        </Trigger>
+        <Trigger Property="IsDropDownOpen" Value="True">
+          <Setter TargetName="Glyph" Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphFocusedBrushKey}}"/>
+          <Setter TargetName="Arrow" Property="Stroke" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphFocusedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".55"/></Trigger>
       </ControlTemplate.Triggers>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
@@ -288,8 +361,172 @@
     <Setter Property="Background" Value="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowBackgroundBrushKey}}"/>
     <Setter Property="BorderBrush" Value="#007ACC"/>
     <Setter Property="BorderThickness" Value="2"/>
-    <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="10,8,10,6"/>
+    <Setter Property="CornerRadius" Value="10"/>
+    <Setter Property="Padding" Value="12,9,12,8"/>
+  </Style>
+
+  <!-- The Plan bar is a quiet pill rather than a raw Expander header: an accent checklist glyph, the header text and
+       a chevron that flips when the section opens. The content keeps the shell's normal Expander behaviour. -->
+  <Style x:Key="ComposerExpander" TargetType="Expander">
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowTextBrushKey}}"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Expander">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <ToggleButton x:Name="HeaderSite" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}"
+                      Foreground="{TemplateBinding Foreground}" Focusable="True" Cursor="Hand"
+                      IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+          <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="Chrome" CornerRadius="6" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="8,4" SnapsToDevicePixels="True">
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="&#xE762;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource {x:Static ui:EnvironmentColors.AccentMediumBrushKey}}"/>
+                <ContentPresenter Grid.Column="1" Margin="6,0,6,0" HorizontalAlignment="Left" VerticalAlignment="Center" ContentSource="Content" RecognizesAccessKey="True"/>
+                <Path x:Name="Chevron" Grid.Column="2" VerticalAlignment="Center" Data="M 0,0 L 4,4 L 8,0"
+                      Stroke="{DynamicResource {x:Static ui:CommonDocumentColors.SupportTextBrushKey}}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundHoverBrushKey}}"/>
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBorderBrushKey}}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundBrushKey}}"/>
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBorderBrushKey}}"/>
+                <Setter TargetName="Chevron" Property="Data" Value="M 0,4 L 4,0 L 8,4"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:EnvironmentColors.AccentMediumBrushKey}}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate></ToggleButton.Template>
+        </ToggleButton>
+        <ContentPresenter x:Name="ExpandSite" Grid.Row="1" Visibility="Collapsed" Margin="0,4,0,0" ContentSource="Content"
+                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+      </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- Composer icon buttons: a rounded transparent face with a quiet hover wash, sized to sit beside the selectors. -->
+  <Style x:Key="ComposerIconButton" TargetType="Button">
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonTextBrushKey}}"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="7,4"/>
+    <Setter Property="MinWidth" Value="30"/>
+    <Setter Property="MinHeight" Value="30"/>
+    <Setter Property="Margin" Value="0,0,4,0"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+      <Border x:Name="Chrome" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundHoverBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBorderBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsPressed" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonPressedBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderPressedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderFocusedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- Stop is the turn's companion to Send: a soft outlined pill, not a second primary action. -->
+  <Style x:Key="ComposerStopButton" TargetType="Button">
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonTextBrushKey}}"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBorderBrushKey}}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="11,4"/>
+    <Setter Property="MinHeight" Value="30"/>
+    <Setter Property="Margin" Value="0,0,4,0"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+      <Border x:Name="Chrome" CornerRadius="15" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundHoverBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsPressed" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonPressedBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderPressedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderFocusedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- Send is one round accent button, matching the composer's blue outline. -->
+  <Style x:Key="ComposerSendButton" TargetType="Button">
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonDefaultTextBrushKey}}"/>
+    <Setter Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonDefaultBrushKey}}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderDefaultBrushKey}}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Width" Value="32"/>
+    <Setter Property="Height" Value="32"/>
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+      <Border x:Name="Chrome" CornerRadius="16" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" SnapsToDevicePixels="True">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonHoverBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderHoverBrushKey}}"/>
+          <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonHoverTextBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsPressed" Value="True">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonPressedBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderPressedBrushKey}}"/>
+          <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonPressedTextBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderFocusedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False">
+          <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonDisabledBrushKey}}"/>
+          <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonBorderDisabledBrushKey}}"/>
+          <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ButtonDisabledTextBrushKey}}"/>
+        </Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- Rounded pill used by the composer's status chips (MCP, attachments, skills). The code behind still owns the
+       border brush for on/off state; the style only supplies the shape, face and hover wash. -->
+  <Style x:Key="ComposerChip" TargetType="Border">
+    <Setter Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundBrushKey}}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBorderBrushKey}}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="CornerRadius" Value="12"/>
+    <Setter Property="Padding" Value="9,4"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Background" Value="{DynamicResource {x:Static ui:CommonDocumentColors.ListItemBackgroundHoverBrushKey}}"/>
+      </Trigger>
+    </Style.Triggers>
   </Style>
 
   <!-- Copilot's transcript: the user's turn is a soft bubble held to the right, the assistant's turn is plain text

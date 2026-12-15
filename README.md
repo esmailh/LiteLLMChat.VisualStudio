@@ -7,7 +7,11 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete user-facing feature guide,
 
 A native WPF VSIX for chatting with any OpenAI-compatible LiteLLM gateway without leaving Visual Studio. It supports multiple servers, model discovery, streaming, reasoning display, read and edit tools, a browser window the agent drives and stays signed in to, VS Code–style context attachments, project folders a conversation can reach beyond the solution, MCP servers, Agent Skills, a Claude Code backend, diagnostics, DPAPI-protected API keys, and a local conversation history.
 
-## Current release — 1.8.21 (2026-12-15)
+## Current release — 1.8.22 (2026-12-15)
+
+Version **1.8.22** refreshes the chat composer's design using native Visual Studio theme tokens. The composer card, **Plan** expander, prompt hint, toolbar selectors, MCP chip, status row, **Stop** and **Send** buttons now share rounded controls: the Plan bar has an accent checklist glyph and a chevron that flips when opened, each composer selector has a leading glyph, a rounded face and a drop-up list, and the Send button is a round accent button with a distinct outlined Stop pill beside the status. Behaviour, keyboard flow, chat persistence and all existing controls are unchanged.
+
+## Previously — 1.8.21 (2026-12-15)
 
 Version **1.8.21** adds **model variants** and OpenCode-style request overlays to the LiteLLM backend, using the same semantics as OpenCode V2. A model can offer named alternatives — a reasoning effort, a token budget, different parameters or headers — and the composer has a **Variant** selector beside the model picker. It lists `default` first and then the model's own variants; choosing `default` clears the variant. The selected variant is stored with the conversation (`model#variant`) while the global setting keeps the base model, and a variant that is no longer available is reported in the transcript instead of falling back silently. Each server's connection dialog now has a **Model variants and request overlays (JSON, optional)** box that accepts OpenCode's provider shape (`settings`, `headers`, `body`, and `models` with `capabilities.reasoning`, `variants`, `settings`, `headers`, `body` and `limit`); invalid JSON or an unknown key is refused with a sentence before the connection is saved.
 
@@ -99,7 +103,7 @@ The current installer is **`LiteLLM.VisualStudio.vsix`**. Version numbers are ma
 - Retains the 300000-character maximum; a smaller model can receive a lower estimated allowance after reserving response space and headroom.
 - Includes optional RTK Git-output filtering, local EXE MCP imports, confirmed Git/GitLab workflows, Claude progress/authentication diagnostics and the reliability fixes described below.
 
-**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.21** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
+**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.22** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
 
 ## Requirements
 
@@ -141,7 +145,7 @@ The header and the composer reflow with the pane. Below about 820px the conversa
 - **Verification and safety:** explicit build outcomes, same-round test gating, dispatch-time permission checks, fail-closed approvals and linked-path rejection for workspace file tools.
 - **Session reliability:** saving a running turn no longer cancels it; interrupted-turn recovery occurs on load.
 
-These describe the **1.8.21** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
+These describe the **1.8.22** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
 
 ## Model-aware request budgeting (LiteLLM)
 
