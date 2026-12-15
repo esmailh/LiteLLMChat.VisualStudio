@@ -35,8 +35,20 @@ $intermediateDir = Join-Path $root "src\LiteLLM.VisualStudio\obj\$Configuration\
 $staleManifest = Join-Path $intermediateDir 'extension.vsixmanifest'
 if (Test-Path $staleManifest) { Remove-Item $staleManifest -Force }
 
-& $msbuild $project '/t:Build;CreateVsixContainer' `
+# GeneratePkgDef is part of PrepareForRun, which Build;CreateVsixContainer does not run. Without naming it here
+# the container packs the .pkgdef left by an earlier build: the DLL's version and attributes change, the
+# registration does not, and the stale page GUID makes Tools > Options > LiteLLM fail to load.
+$stalePkgDef = Join-Path $intermediateDir 'LiteLLM.VisualStudio.pkgdef'
+$staleLatestPkgDef = Join-Path $intermediateDir 'LiteLLM.VisualStudio.latest.pkgdef'
+foreach ($pkgdef in @($stalePkgDef, $staleLatestPkgDef)) { if (Test-Path $pkgdef) { Remove-Item $pkgdef -Force } }
+
+# CreatePkgDefAssemblyToProcess defaults to $(TargetPath) when VsSDK.targets are imported, before the SDK sets
+# TargetPath, so it arrives empty and CreatePkgDef fails with VSSDK1032. Name the built assembly explicitly.
+$assembly = Join-Path $root "src\LiteLLM.VisualStudio\bin\$Configuration\net48\LiteLLM.VisualStudio.dll"
+
+& $msbuild $project '/t:Build;GeneratePkgDef;CreateVsixContainer' `
     "/p:Configuration=$Configuration" `
+    "/p:CreatePkgDefAssemblyToProcess=$assembly" `
     "/p:IntermediateOutputPath=obj/$Configuration/net48/" `
     "/p:TemplateOutputDirectory=$intermediate/" `
     "/p:FileManifest=$intermediate/files.json" `

@@ -964,8 +964,11 @@ internal sealed class AgentHarness
     {
         var key = (_services.Settings.UtilityModelKey ?? "").Trim();
         if (key.Length == 0) return fallback;
-        return _services.Catalog.Match(key)
-            ?? _services.Models.FirstOrDefault(m => string.Equals(m.Id, key, StringComparison.OrdinalIgnoreCase))
-            ?? fallback;
+        ModelSelection.Split(key, out var baseKey, out var variant);
+        var match = _services.Catalog.Match(key)
+            ?? _services.Models.FirstOrDefault(m => string.Equals(m.Id, baseKey, StringComparison.OrdinalIgnoreCase));
+        if (match == null) return fallback;
+        try { return ModelVariants.WithVariant(match, variant); }
+        catch (ModelVariantException) { return match; }
     }
 }

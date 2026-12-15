@@ -20,6 +20,7 @@ public partial class ServerDialog : Window
             EnabledBox.IsChecked = server.Enabled;
             DeploymentBox.Text = server.Deployment;
             ApiVersionBox.Text = server.ApiVersion;
+            ModelConfigBox.Text = server.ModelConfigJson ?? "";
             // Matched by label rather than by SelectedValue: the items are ComboBoxItem objects, so a string value never
             // equals one and the box would silently fall back to the first provider.
             ProviderBox.SelectedIndex = 0;
@@ -34,12 +35,14 @@ public partial class ServerDialog : Window
     private void Save_Click(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(NameBox.Text) || !Uri.TryCreate(UrlBox.Text.Trim(), UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https")) { MessageBox.Show(this, "Enter a name and an absolute HTTP or HTTPS URL.", "LiteLLM", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+        var modelConfig = (ModelConfigBox.Text ?? "").Trim();
+        if (!ServerModelConfig.TryParse(modelConfig, out _, out var configError)) { MessageBox.Show(this, configError, "Model variants", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
         try
         {
             // The key is protected first: if the machine refuses to protect it the connection is left exactly as it was
             // rather than half-written, which is the state that used to leave a server pointing at a key of "".
             var protectedKey = KeyBox.Password.Length > 0 ? _protector.Protect(KeyBox.Password) : _server.ProtectedApiKey;
-            _server.Name = NameBox.Text.Trim(); _server.BaseUrl = UrlBox.Text.Trim().TrimEnd('/'); _server.Provider = (ProviderBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Content?.ToString() ?? "OpenAI Compatible"; _server.Deployment = DeploymentBox.Text.Trim(); _server.ApiVersion = ApiVersionBox.Text.Trim(); _server.Enabled = EnabledBox.IsChecked == true; _server.ProtectedApiKey = protectedKey;
+            _server.Name = NameBox.Text.Trim(); _server.BaseUrl = UrlBox.Text.Trim().TrimEnd('/'); _server.Provider = (ProviderBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Content?.ToString() ?? "OpenAI Compatible"; _server.Deployment = DeploymentBox.Text.Trim(); _server.ApiVersion = ApiVersionBox.Text.Trim(); _server.Enabled = EnabledBox.IsChecked == true; _server.ProtectedApiKey = protectedKey; _server.ModelConfigJson = modelConfig;
         }
         catch (Exception ex)
         {

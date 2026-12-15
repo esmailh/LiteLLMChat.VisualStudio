@@ -34,6 +34,9 @@ public partial class ChatControl : UserControl, IAgentView
     private string _mode = "agent";
     private bool _follow = true;
     private bool _narrow;
+    /// <summary>Set while ReloadModels is repopulating both pickers so their SelectionChanged handlers do not
+    /// treat the programmatic selection as the user choosing a model or clearing a variant.</summary>
+    private bool _reloadingModels;
     private ChatTurnState? _activeTurn;
     private int _turnStart;
     /// <summary>What MCP looks like for the open solution, computed when the window loads and when the settings or
@@ -145,6 +148,7 @@ public partial class ChatControl : UserControl, IAgentView
         HeaderTools.Margin = new Thickness(0, 10, 0, 0);
         SessionBox.MaxWidth = narrow ? available : 180;
         ModelBox.MaxWidth = narrow ? available : 200;
+        if (VariantBox != null) VariantBox.MaxWidth = narrow ? available : 130;
 
         // The composer's own button strip gets the same treatment: beside the status line when there is room, and on a
         // line of its own under it when there is not, where it has the whole pane to wrap into rather than being cut
@@ -429,7 +433,73 @@ public partial class ChatControl : UserControl, IAgentView
             .Any(server => server != null && server.Enabled && server.AppliesTo(root) &&
                            !(Services.Mcp.StatusOf(server.Id)?.Connected ?? false));
     private void ReloadSessions() { SessionBox.ItemsSource = null; SessionBox.ItemsSource = Services.Sessions.Sessions; SessionBox.SelectedValuePath = "Id"; SessionBox.SelectedValue = Services.Sessions.ActiveSessionId; RefreshDeleteButton(_generation != null); }
-    private void ReloadModels() { var selected = Services.ActiveSession.SelectedModelKey.Length > 0 ? Services.ActiveSession.SelectedModelKey : Services.Settings.SelectedModelKey; ModelBox.ItemsSource = null; ModelBox.ItemsSource = Services.Models; ModelBox.SelectedItem = Services.Models.FirstOrDefault(m => m.Key == selected) ?? Services.Models.FirstOrDefault(); if (ModelBox.SelectedItem is ModelInfo model) ModelBox.ToolTip = model.Id; StateText.Text = Services.Models.Count == 0 ? "Configure a server in the Dashboard" : string.Empty; }
+    private void ReloadModels()
+    {
+        if (ModelBox == null) return;
+        _reloadingModels = true;
+        try
+        {
+            var selected = Services.ActiveSession.SelectedModelKey.Length > 0 ? Services.ActiveSession.SelectedModelKey : Services.Settings.SelectedModelKey;
+            ModelSelection.Split(selected, out var baseKey, out var variant);
+            var models = Services.Models;
+            ModelBox.ItemsSource = null;
+            ModelBox.ItemsSource = models;
+            var model = models.FirstOrDefault(m => string.Equals(m.Key, baseKey, StringComparison.Ordinal)) ?? models.FirstOrDefault();
+            ModelBox.SelectedItem = model;
+            ReloadVariants(model, variant);
+            UpdateModelToolTip(model, model == null ? "" : variant);
+            StateText.Text = models.Count == 0 ? "Configure a server in the Dashboard" : string.Empty;
+        }
+        finally { _reloadingModels = false; }
+    }
+    /// <summary>The variant picker lists OpenCode's <c>default</c> first, then the model's own variants. A model
+    /// without variants still shows the disabled default row so the control's meaning does not change with the
+    /// model.</summary>
+    private void ReloadVariants(ModelInfo? model, string variant)
+    {
+        if (VariantBox == null) return;
+        var items = new List<string> { "default" };
+        if (model?.Variants != null) items.AddRange(model.Variants.Select(v => v.Id));
+        VariantBox.ItemsSource = null;
+        VariantBox.ItemsSource = items;
+        var normalized = ModelSelection.NormalizeVariant(variant);
+        VariantBox.SelectedItem = normalized.Length > 0 && items.Contains(normalized) ? normalized : "default";
+        SetModelPickerEnabled(_generation != null);
+    }
+    private void UpdateModelToolTip(ModelInfo? model, string? variant)
+    {
+        if (model == null) return;
+        var normalized = ModelSelection.NormalizeVariant(variant);
+        ModelBox.ToolTip = normalized.Length == 0 ? model.Id : model.Id + "#" + normalized;
+        if (VariantBox != null)
+            VariantBox.ToolTip = normalized.Length == 0 ? "Variant: default" : "Variant: " + normalized;
+    }
+    private void SetModelPickerEnabled(bool busy)
+    {
+        var litellm = !string.Equals(Services.ActiveSession.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase);
+        if (ModelBox != null) ModelBox.IsEnabled = !busy && litellm;
+        if (VariantBox != null) VariantBox.IsEnabled = !busy && litellm && VariantBox.Items.Count > 1;
+    }
+    private string SelectedModelSelection()
+    {
+        if (!(ModelBox.SelectedItem is ModelInfo model)) return "";
+        var variant = (VariantBox?.SelectedItem as string) ?? "";
+        return ModelSelection.Compose(model.Key, variant);
+    }
+    private bool TrySelectedModel(out ModelInfo model)
+    {
+        model = null!;
+        if (!(ModelBox.SelectedItem is ModelInfo selected)) return false;
+        var variant = (VariantBox?.SelectedItem as string) ?? "";
+        try { model = ModelVariants.WithVariant(selected, variant); return true; }
+        catch (Exception ex)
+        {
+            AddToolNote("error", ex.Message, false, null, ex.ToString());
+            StateText.Text = ex.Message;
+            Services.Log(ex.ToString());
+            return false;
+        }
+    }
     private void RenderSession()
     {
         _renderedSession = Services.ActiveSession;
@@ -466,8 +536,8 @@ public partial class ChatControl : UserControl, IAgentView
         RefreshProjectChip();
         foreach (var turn in Services.ActiveSession.Turns) RefreshChanges(turn.Id);
     }
-    private void SaveSession() => SaveSession(Services.ActiveSession, (ModelBox.SelectedItem as ModelInfo)?.Key);
-    private void SaveSession(ChatSessionState session, string? selectedModelKey = null) { session.UpdatedUtc = DateTime.UtcNow; session.SelectedModelKey = selectedModelKey ?? session.SelectedModelKey; if (session.HasMessages && session.Title == "New chat") { var first = session.Turns.SelectMany(t => t.Messages).FirstOrDefault(m => m.Role == "user"); if (first != null) session.Title = ChatStateLimits.OneLine(first.Content, 42); } Services.SaveSessions(); }
+    private void SaveSession() => SaveSession(Services.ActiveSession, SelectedModelSelection());
+    private void SaveSession(ChatSessionState session, string? selectedModelKey = null) { session.UpdatedUtc = DateTime.UtcNow; session.SelectedModelKey = string.IsNullOrEmpty(selectedModelKey) ? session.SelectedModelKey : selectedModelKey; if (session.HasMessages && session.Title == "New chat") { var first = session.Turns.SelectMany(t => t.Messages).FirstOrDefault(m => m.Role == "user"); if (first != null) session.Title = ChatStateLimits.OneLine(first.Content, 42); } Services.SaveSessions(); }
     private async void Send_Click(object sender, RoutedEventArgs e) => await SendAsync();
 
     private async Task SendClaudeAsync(string input)
@@ -721,7 +791,8 @@ public partial class ChatControl : UserControl, IAgentView
             if (EditTools.Revisions > editsBefore) { _symbolIndex = null; _ = EnsureReferencesAsync(); }
             return;
         }
-        if (!(ModelBox.SelectedItem is ModelInfo model)) return;
+        if (!(ModelBox.SelectedItem is ModelInfo)) return;
+        if (!TrySelectedModel(out var model)) return;
         input = input.Trim();
         // "/compact" is this backend's own command: it folds the conversation now and sends nothing, so the chat
         // stays idle until the next message — which then opens with the checkpoint. The Claude backend's own
@@ -1513,7 +1584,7 @@ public partial class ChatControl : UserControl, IAgentView
         UpdateActivity();
         if (!value) RefreshPlanSection();
         StopButton.IsEnabled = value; BackendBox.IsEnabled = !value; ModeBox.IsEnabled = !value; SessionBox.IsEnabled = !value;
-        ModelBox.IsEnabled = !value && !string.Equals(Services.ActiveSession.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase);
+        SetModelPickerEnabled(value);
         // One slot, two meanings, the way the chat view in Visual Studio Code swaps its send button for a stop button
         // rather than leaving two of them side by side and asking the reader which one applies.
         StopButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
@@ -2735,13 +2806,32 @@ public partial class ChatControl : UserControl, IAgentView
         return end - _slashTokenStart;
     }
 
-    private void ModelBox_SelectionChanged(object sender, SelectionChangedEventArgs e) { if (ModelBox.SelectedItem is ModelInfo m) { ModelBox.ToolTip = m.Id; Services.Settings.SelectedModelKey = m.Key; Services.ActiveSession.SelectedModelKey = m.Key; Services.Save(); Services.SaveSessions(); } }
+    private void ModelBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_reloadingModels || !(ModelBox.SelectedItem is ModelInfo m)) return;
+        _reloadingModels = true;
+        try { ReloadVariants(m, ""); }
+        finally { _reloadingModels = false; }
+        Services.Settings.SelectedModelKey = m.Key;
+        Services.ActiveSession.SelectedModelKey = m.Key;
+        UpdateModelToolTip(m, "");
+        Services.Save(); Services.SaveSessions();
+    }
+    private void VariantBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_reloadingModels || !(VariantBox.SelectedItem is string variant) || !(ModelBox.SelectedItem is ModelInfo m)) return;
+        var normalized = ModelSelection.NormalizeVariant(variant);
+        Services.Settings.SelectedModelKey = m.Key;
+        Services.ActiveSession.SelectedModelKey = ModelSelection.Compose(m.Key, normalized);
+        UpdateModelToolTip(m, normalized);
+        Services.Save(); Services.SaveSessions();
+    }
     private void ReloadBackend()
     {
         if (BackendBox == null) return;
         var backend = Services.ActiveSession.ExecutionBackend;
         BackendBox.SelectedItem = BackendBox.Items.OfType<ComboBoxItem>().FirstOrDefault(i => string.Equals(i.Tag as string, backend, StringComparison.OrdinalIgnoreCase)) ?? BackendBox.Items[0];
-        ModelBox.IsEnabled = _generation == null && !string.Equals(backend, "claude", StringComparison.OrdinalIgnoreCase);
+        SetModelPickerEnabled(_generation != null);
     }
     private void BackendBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -2756,7 +2846,7 @@ public partial class ChatControl : UserControl, IAgentView
             // changing the stored backend, so it cannot start a connect loop.
             if (normalized == "litellm") _ = AutoConnectMcpAsync(_loadVersion);
         }
-        ModelBox.IsEnabled = normalized == "litellm";
+        SetModelPickerEnabled(_generation != null);
         SlashCommandPopup.IsOpen = false;
         if (normalized == "claude") RefreshSlashCommands();
     }

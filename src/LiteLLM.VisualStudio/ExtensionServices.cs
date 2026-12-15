@@ -233,14 +233,14 @@ internal sealed class ExtensionServices : IDisposable
     {
         var tools = ToolsFor(mcpTools, skillTools);
         RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
-        var server = Settings.Servers.First(s => s.Id == model.ServerId); Log("Chat request started: " + model.Id + " on " + server.Name);
-        return _client.StreamAsync(server, model.Id, messages, Settings, tools, update, token);
+        var server = Settings.Servers.First(s => s.Id == model.ServerId); Log("Chat request started: " + model.Id + (model.VariantId.Length > 0 ? "#" + model.VariantId : "") + " on " + server.Name);
+        return _client.StreamAsync(server, model, messages, Settings, tools, update, token);
     }
     internal async Task<ChatMessage> CompleteAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false)
     {
         var tools = ToolsFor(mcpTools, skillTools);
         RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
-        return await _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model.Id, messages, Settings, tools, token);
+        return await _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model, messages, Settings, tools, token);
     }
 
     /// <summary>A call the extension makes on its own behalf rather than one the user asked for: the context
@@ -249,7 +249,7 @@ internal sealed class ExtensionServices : IDisposable
     /// It also leaves the recorded exchange alone, so the copy-request command keeps naming the round the user
     /// is looking at.</summary>
     internal Task<ChatMessage> CompleteInternalAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, UserSettings settings, CancellationToken token) =>
-        _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model.Id, messages, settings, null, token, false);
+        _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model, messages, settings, null, token, false);
     internal async Task<string> GetSelectionAsync()
     {
         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();

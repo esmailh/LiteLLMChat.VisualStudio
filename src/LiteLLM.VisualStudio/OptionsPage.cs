@@ -1,8 +1,14 @@
+using System;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using LiteLLM.Core;
 using Microsoft.VisualStudio.Shell;
 
 namespace LiteLLM.VisualStudio;
+// An explicit GUID keeps the pkgdef registration and Type.GUID identical across builds. Without it the GUID is
+// generated from the assembly and changes when the version does, so a stale pkgdef registers a page the rebuilt
+// package no longer answers to and Visual Studio reports "An error occurred loading this property page".
+[Guid("5B68B3C0-4B54-472A-A71A-8424B4244782")]
 public sealed class LiteLlmOptionsPage : DialogPage
 {
     [Category("Chat"), DisplayName("Request timeout (seconds)"), DefaultValue(120)] public int RequestTimeoutSeconds { get; set; } = 120;

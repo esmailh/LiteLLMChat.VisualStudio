@@ -203,14 +203,29 @@ public partial class SkillEditorDialog : Window
         var key = (Services.Settings.UtilityModelKey ?? "").Trim();
         if (key.Length > 0)
         {
+            ModelSelection.Split(key, out var baseKey, out var variant);
             var match = Services.Catalog.Match(key);
-            if (match != null && models.Any(model => model.Key == match.Key)) return match;
-            var byId = models.FirstOrDefault(model => string.Equals(model.Id, key, StringComparison.OrdinalIgnoreCase));
-            if (byId != null) return byId;
+            if (match != null && models.Any(model => model.Key == match.Key))
+            {
+                try { return ModelVariants.WithVariant(match, variant); }
+                catch (ModelVariantException) { return match; }
+            }
+            var byId = models.FirstOrDefault(model => string.Equals(model.Id, baseKey, StringComparison.OrdinalIgnoreCase));
+            if (byId != null)
+            {
+                try { return ModelVariants.WithVariant(byId, variant); }
+                catch (ModelVariantException) { return byId; }
+            }
         }
         var selected = Services.ActiveSession.SelectedModelKey;
-        return models.FirstOrDefault(model => string.Equals(model.Key, selected, StringComparison.Ordinal))
-               ?? models[0];
+        var selectedMatch = models.FirstOrDefault(model => string.Equals(model.Key, ModelSelection.SplitKey(selected), StringComparison.Ordinal));
+        if (selectedMatch != null && selected.Length > 0)
+        {
+            var variant = ModelSelection.SplitVariant(selected);
+            try { return ModelVariants.WithVariant(selectedMatch, variant); }
+            catch (ModelVariantException) { return selectedMatch; }
+        }
+        return models[0];
     }
 
     private void Template_Click(object sender, RoutedEventArgs e)

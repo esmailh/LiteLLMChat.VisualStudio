@@ -33,7 +33,7 @@ public partial class DashboardControl : UserControl
     private void ReloadModels()
     {
         if (Models == null || Search == null || ServerFilter == null) return; var query = Search.Text ?? ""; var server = ServerFilter.SelectedItem as string;
-        Models.ItemsSource = Services.Catalog.GetAll(Services.Settings.Servers.Where(s => s.Enabled).Select(s => s.Id)).Where(m => (string.IsNullOrEmpty(query) || m.Id.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) && (string.IsNullOrEmpty(server) || server == "All servers" || m.ServerName == server)).Select(m => new ModelRow(m, !Services.Settings.DisabledModelKeys.Contains(m.Key), Services.Usage.For(m.Key))).ToList();
+        Models.ItemsSource = Services.Catalog.GetAll(Services.Settings.Servers.Where(s => s.Enabled).Select(s => s.Id)).Where(m => (string.IsNullOrEmpty(query) || m.Id.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 || m.Label.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) && (string.IsNullOrEmpty(server) || server == "All servers" || m.ServerName == server)).Select(m => new ModelRow(m, !Services.Settings.DisabledModelKeys.Contains(m.Key), Services.Usage.For(m.Key))).ToList();
         // The totals are read from the ledger on every reload rather than kept in a field: a turn can finish while
         // this page is open, and the ledger is the one place the number lives.
         UsageSummary.Text = Services.Usage.Summary;
@@ -74,7 +74,8 @@ public partial class DashboardControl : UserControl
             UsageDetail = usage?.Detail;
         }
         internal ModelInfo Model { get; }
-        public string Name => Model.Id;
+        public string Name => Model.Label;
+        public string Variants => "Variants: " + string.Join(", ", new[] { "default" }.Concat(Model.Variants.Select(v => v.Id)));
         public string Server => Model.ServerName;
         public bool Enabled { get; set; }
         /// <summary>Empty when the model has not been called, or when its server never reported usage. An empty

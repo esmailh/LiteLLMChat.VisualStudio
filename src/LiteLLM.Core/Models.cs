@@ -18,6 +18,9 @@ public sealed class ServerConfiguration
     public string Organization { get; set; } = "";
     public string Deployment { get; set; } = "";
     public string ApiVersion { get; set; } = "";
+    /// <summary>Optional OpenCode provider-entry JSON: provider settings, headers and body, plus per-model
+    /// settings, headers, body, reasoning capabilities and variants. Parsed by <see cref="ServerModelConfig"/>.</summary>
+    public string ModelConfigJson { get; set; } = "";
 }
 /// <summary>Where conversations are copied to, and how that repository authenticates. The token is stored
 /// DPAPI-protected and never written in the clear; authentication mode <c>credential</c> uses whatever Git for
@@ -172,13 +175,39 @@ public sealed class UserSettings
 public sealed class ModelInfo
 {
     public int ContextWindowTokens { get; set; }
+    public int OutputWindowTokens { get; set; }
+    public bool SupportsTools { get; set; }
+    public bool SupportsVision { get; set; }
+    public bool SupportsPdf { get; set; }
+    public bool SupportsReasoning { get; set; }
+    public bool IsClaude { get; set; }
+    public double? InputCostPerMillion { get; set; }
+    public double? OutputCostPerMillion { get; set; }
+    public double? CacheReadCostPerMillion { get; set; }
+    public double? CacheWriteCostPerMillion { get; set; }
     public string Id { get; set; } = "";
+    /// <summary>The model id sent in a request when <c>modelID</c> aliases the catalog id. Empty falls back to <see cref="Id"/>.</summary>
+    public string ApiModelId { get; set; } = "";
+    public string DisplayName { get; set; } = "";
     public Guid ServerId { get; set; }
     public string ServerName { get; set; } = "";
     public string OwnedBy { get; set; } = "";
+    /// <summary>The model variants offered by this model, after generation and configured overlay.</summary>
+    public List<ModelVariant> Variants { get; set; } = new List<ModelVariant>();
+    /// <summary>The variant applied to this resolved copy; empty means the model's default behavior.</summary>
+    public string VariantId { get; set; } = "";
+    /// <summary>Effective request settings after provider, model and selected variant overlays.</summary>
+    public JObject? Settings { get; set; }
+    /// <summary>Effective request headers after provider, model and selected variant overlays.</summary>
+    public JObject? Headers { get; set; }
+    /// <summary>Effective request body overlay after provider, model and selected variant overlays.</summary>
+    public JObject? Body { get; set; }
     public string Key => ServerId.ToString("N") + ":" + Id;
-    public string ShortId => Id.Length <= 16 ? Id : Id.Substring(0, 15) + "…";
-    public override string ToString() => Id + " · " + ServerName;
+    public string RequestModelId => string.IsNullOrEmpty(ApiModelId) ? Id : ApiModelId;
+    /// <summary>The configured display name when one was given, otherwise the model id.</summary>
+    public string Label => string.IsNullOrEmpty(DisplayName) ? Id : DisplayName;
+    public string ShortId => Label.Length <= 16 ? Label : Label.Substring(0, 15) + "…";
+    public override string ToString() => Label + " · " + ServerName;
 }
 public sealed class ChatMessage
 {
