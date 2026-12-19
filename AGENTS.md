@@ -341,7 +341,9 @@ use. It is the answer to opencode's `bash`-opening-a-browser, given a protocol i
 
 Conversations belong to a solution scope and are stored by `ChatSessionStore`. The Dashboard has no Sessions page:
 Git sync and its settings were removed, and the chat header owns the transfer actions through `SessionTransfer`
-(Core) and `ExtensionServices` (`ImportSessions`, `DeleteAllSessions`).
+(Core) and `ExtensionServices` (`ImportSessions`, `DeleteAllSessions`). The header shows the brand, the session
+picker and the single-conversation actions in one compact row (wrapping under the brand on narrow panes);
+**Export**, **Import** and **Delete all** live in its **⋯** overflow menu so the bar stays quiet.
 
 - **The file is plain JSON by design.** `SessionTransfer.Export` writes one envelope with
   `format: "litellm-chat-sessions"`, a version, the export time and the sessions; it carries the same prompts,

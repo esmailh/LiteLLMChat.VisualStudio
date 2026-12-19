@@ -39,7 +39,7 @@ This guide describes **1.8.26**. The installer is **LiteLLM.VisualStudio.vsix**,
 
 ## Current release — 1.8.26 (2026-12-19)
 
-Version **1.8.26** modernizes the Chat header and its conversation toolbar with native Visual Studio theme tokens: the session picker is a rounded, glyph-led drop-down, and the prompt list, New chat, Delete, Export, Import, Delete all and Project actions share one quiet toolbar strip that wraps in narrow panes. **Export** writes the current conversation or every non-empty conversation for this solution to a plain-text JSON file; **Import** reads that file back, normalizes every conversation as untrusted input, merges by id keeping the newer `UpdatedUtc`, and reports added, updated, unchanged and skipped entries without evicting local chats past the 20-conversation limit. **Delete all** removes every conversation for the current solution after confirmation and leaves one fresh empty chat. The Dashboard **Sessions** tab and its Git sync backend, settings and tests have been removed.
+Version **1.8.26** modernizes the Chat header into a compact brand row and a single quiet toolbar with native Visual Studio theme tokens: the session picker is a rounded, glyph-led drop-down, and the prompt list, New chat, Delete, Project and **⋯** menu share one row (dropping under the brand in narrow panes). The **⋯** menu holds **Export**, **Import** and **Delete all**. **Export** writes the current conversation or every non-empty conversation for this solution to a plain-text JSON file; **Import** reads that file back, normalizes every conversation as untrusted input, merges by id keeping the newer `UpdatedUtc`, and reports added, updated, unchanged and skipped entries without evicting local chats past the 20-conversation limit. **Delete all** removes every conversation for the current solution after confirmation and leaves one fresh empty chat. The Dashboard **Sessions** tab and its Git sync backend, settings and tests have been removed.
 
 ## Previously — 1.8.25 (2026-12-15)
 
@@ -381,7 +381,7 @@ Saving an active pending/streaming turn preserves its state; interrupted-turn re
 
 ## Conversation export, import and delete-all
 
-The chat header's conversation toolbar carries **Export**, **Import** and **Delete all** beside the picker and the single-conversation actions. The Dashboard has no Sessions page: Git sync and its repository settings were removed from both the UI and backend.
+The chat header's **⋯** menu carries **Export**, **Import** and **Delete all** beside the picker and the single-conversation actions; the toolbar itself stays to the session picker, prompt list, New chat, Delete and Project chip. The Dashboard has no Sessions page: Git sync and its repository settings were removed from both the UI and backend.
 
 - **Export:** choose the current conversation or every non-empty conversation for this solution. One readable JSON file is written with a format marker and version. It is plain text — prompts, replies, tool output, attachment previews, plans and added folder paths are included — and the dialog and result say so.
 - **Import:** reads that JSON file back into the current solution. It accepts the format and version it knows, bounds the file size and conversation count, normalizes every conversation through the same limits as stored sessions, recovers interrupted turns as cancelled, and reports added, updated, unchanged, skipped and unreadable entries.

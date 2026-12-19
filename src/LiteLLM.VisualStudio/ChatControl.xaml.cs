@@ -123,8 +123,8 @@ public partial class ChatControl : UserControl, IAgentView
     }
 
     internal ChatControl() { InitializeComponent(); VsTheme.Apply(this); Current = this; Loaded += OnLoaded; Unloaded += OnUnloaded; SizeChanged += OnSizeChanged; }
-    /// <summary>Below this the whole header row of controls cannot sit beside the brand any more.</summary>
-    private const double NarrowWidth = 820;
+    /// <summary>Below this the toolbar drops under the brand instead of sharing its row.</summary>
+    private const double NarrowWidth = 600;
     /// <summary>How many files the reference list holds. Past it a link still opens when the reply wrote a path
     /// that exists; only a bare name is left to the folders that were read.</summary>
     private const int MaxReferenceFiles = 20000;
@@ -141,15 +141,27 @@ public partial class ChatControl : UserControl, IAgentView
         if (_narrow == narrow && Math.Abs(_toolsWidth - available) < 1) return;
         _narrow = narrow; _toolsWidth = available;
 
-        // Narrow: the controls move under the brand, where the row is the full width of the pane and they wrap. Wide:
-        // back beside it, each at the width it was designed for.
+        // Wide: the toolbar shares the brand's single row, aligned to the right edge. Narrow: it drops under the brand,
+        // where the row is the full width of the pane and wraps cleanly.
         // Narrow keeps the row inside the one star column rather than spanning the Auto column beside it: a child that
         // spans into an Auto column is measured against the whole pane instead of the column, so the row came out wider
         // than the window it was in.
-        Grid.SetRow(SessionBar, 1); Grid.SetColumn(SessionBar, 1); Grid.SetColumnSpan(SessionBar, 2);
-        SessionBar.Margin = new Thickness(0, 10, 0, 0);
-        SessionBar.MaxWidth = available;
-        SessionBox.MaxWidth = narrow ? Math.Max(160, available - 16) : 240;
+        if (narrow)
+        {
+            Grid.SetRow(SessionBar, 1); Grid.SetColumn(SessionBar, 1); Grid.SetColumnSpan(SessionBar, 2);
+            SessionBar.Margin = new Thickness(0, 8, 0, 0);
+            SessionBar.HorizontalAlignment = HorizontalAlignment.Left;
+            SessionBar.MaxWidth = available;
+            SessionBox.MaxWidth = Math.Max(150, available - 16);
+        }
+        else
+        {
+            Grid.SetRow(SessionBar, 0); Grid.SetColumn(SessionBar, 2); Grid.SetColumnSpan(SessionBar, 1);
+            SessionBar.Margin = new Thickness(10, 0, 0, 0);
+            SessionBar.HorizontalAlignment = HorizontalAlignment.Right;
+            SessionBar.MaxWidth = Math.Max(200, width - 130);
+            SessionBox.MaxWidth = 240;
+        }
         ModelBox.MaxWidth = narrow ? available : 200;
         if (VariantBox != null) VariantBox.MaxWidth = narrow ? available : 130;
 
@@ -1624,12 +1636,10 @@ public partial class ChatControl : UserControl, IAgentView
     /// turn that is just starting a turn that is not running.</summary>
     private void RefreshSessionButtons(bool busy)
     {
-        var sessions = Services.Sessions.Sessions.Where(session => session != null).ToList();
-        var anyContent = sessions.Any(session => session.HasMessages);
         DeleteChatButton.IsEnabled = !busy && Services.ActiveSession.HasMessages;
-        ExportButton.IsEnabled = !busy && anyContent;
-        ImportButton.IsEnabled = !busy;
-        DeleteAllButton.IsEnabled = !busy && (sessions.Count > 1 || anyContent);
+        // Import is always available while idle, even when there is nothing to export or delete, so the overflow
+        // menu itself stays live and only its unavailable items are disabled.
+        MoreButton.IsEnabled = !busy;
     }
 
     /// <summary>Deletes the conversation on screen — the one the history drop-down is showing, which is what lets this
@@ -1650,23 +1660,29 @@ public partial class ChatControl : UserControl, IAgentView
         Composer.Focus();
     }
 
-    /// <summary>Exports one conversation or all of them as a plain-text JSON file. The menu sits below the header
-    /// button because the header is at the top of the tool window; both entries are disabled when there is nothing
-    /// with a message to write.</summary>
-    private void Export_Click(object sender, RoutedEventArgs e)
+    /// <summary>The overflow menu for secondary conversation actions: export one or all conversations, import a
+    /// file, and delete every conversation. Keeping them in one menu keeps the header to a single quiet row; each
+    /// item is disabled when it would have nothing to do rather than failing silently after being clicked.</summary>
+    private void More_Click(object sender, RoutedEventArgs e)
     {
         if (_generation != null) return;
         var active = Services.ActiveSession;
-        var all = Services.Sessions.Sessions
-            .Where(session => session != null && session.HasMessages)
+        var sessions = Services.Sessions.Sessions.Where(session => session != null).ToList();
+        var all = sessions
+            .Where(session => session.HasMessages)
             .OrderByDescending(session => session.UpdatedUtc)
             .ToList();
+        var canDeleteAll = sessions.Count > 1 || all.Count > 0;
         var menu = Menu(
             Item("Export this conversation…", () => ExportConversations(new List<ChatSessionState> { active }, DefaultExportName(active.Title)), active.HasMessages),
-            Item("Export all conversations (" + all.Count + ")…", () => ExportConversations(all, DefaultExportName("")), all.Count > 0));
-        menu.PlacementTarget = ExportButton;
+            Item("Export all conversations (" + all.Count + ")…", () => ExportConversations(all, DefaultExportName("")), all.Count > 0),
+            null,
+            Item("Import conversations…", ImportConversations),
+            null,
+            Item("Delete all conversations…", DeleteAllConversations, canDeleteAll));
+        menu.PlacementTarget = MoreButton;
         menu.Placement = PlacementMode.Bottom;
-        ExportButton.ContextMenu = menu;
+        MoreButton.ContextMenu = menu;
         menu.IsOpen = true;
     }
 
@@ -1717,7 +1733,7 @@ public partial class ChatControl : UserControl, IAgentView
     /// <summary>Imports a JSON export into the current solution's document. The file is untrusted, so reading is
     /// bounded before parsing and every conversation goes through the store's normalization; the report says what
     /// landed, what was already newer locally, and what did not fit rather than importing silently.</summary>
-    private void Import_Click(object sender, RoutedEventArgs e)
+    private void ImportConversations()
     {
         if (_generation != null) { StateText.Text = "Wait for the running turn to finish before importing conversations."; return; }
         try
@@ -1801,7 +1817,7 @@ public partial class ChatControl : UserControl, IAgentView
 
     /// <summary>Deletes every conversation in the current solution scope after one confirmation. The draft in the
     /// composer is kept, as it is for a single delete: it is the message being written, not part of the history.</summary>
-    private void DeleteAll_Click(object sender, RoutedEventArgs e)
+    private void DeleteAllConversations()
     {
         if (_generation != null) { StateText.Text = "Wait for the running turn to finish before deleting conversations."; return; }
         var sessions = Services.Sessions.Sessions.Where(session => session != null).ToList();
