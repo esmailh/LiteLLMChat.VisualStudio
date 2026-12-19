@@ -258,6 +258,66 @@
     </ControlTemplate></Setter.Value></Setter>
   </Style>
 
+  <!-- The chat header's conversation picker shares the composer's rounded, glyph-led selector, but drops downward
+       because the header sits at the top of the tool window. The popup is pinned to the box width so a long title
+       trims inside the list instead of stretching the dropdown across the pane. -->
+  <Style x:Key="HeaderSelect" TargetType="ComboBox">
+    <Setter Property="MinHeight" Value="30"/>
+    <Setter Property="Height" Value="30"/>
+    <Setter Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxTextBrushKey}}"/>
+    <Setter Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBackgroundBrushKey}}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderBrushKey}}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+      <Grid>
+        <ToggleButton x:Name="Toggle" Focusable="False" ClickMode="Press"
+                      Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+          <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="Chrome" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" SnapsToDevicePixels="True"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBackgroundHoverBrushKey}}"/>
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderHoverBrushKey}}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxBorderFocusedBrushKey}}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate></ToggleButton.Template>
+        </ToggleButton>
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock x:Name="Glyph" Grid.Column="0" Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="12" Margin="9,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                     Foreground="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphBrushKey}}"/>
+          <ContentPresenter x:Name="ContentSite" Grid.Column="1" Margin="6,0,4,0" VerticalAlignment="Center" HorizontalAlignment="Stretch" IsHitTestVisible="False"
+                            Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
+          <Path x:Name="Arrow" Grid.Column="2" Margin="0,0,9,0" VerticalAlignment="Center" IsHitTestVisible="False" Data="M 0,0 L 4,4 L 8,0"
+                Stroke="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphBrushKey}}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        </Grid>
+        <Popup x:Name="PART_Popup" Placement="Bottom" VerticalOffset="4" AllowsTransparency="True" Focusable="False" IsOpen="{TemplateBinding IsDropDownOpen}">
+          <Border Width="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}" Padding="3"
+                  Background="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListBackgroundBrushKey}}"
+                  BorderBrush="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxListBorderBrushKey}}" BorderThickness="1" CornerRadius="6" SnapsToDevicePixels="True">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+            </ScrollViewer>
+          </Border>
+        </Popup>
+      </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsDropDownOpen" Value="True">
+          <Setter TargetName="Glyph" Property="Foreground" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphFocusedBrushKey}}"/>
+          <Setter TargetName="Arrow" Property="Stroke" Value="{DynamicResource {x:Static ui:CommonControlsColors.ComboBoxGlyphFocusedBrushKey}}"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".55"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
   <!-- The stock ProgressBar template already takes its track and indicator from Background and Foreground; it was only
        ever the colours that were wrong. This keeps the shell's own indeterminate animation. -->
   <Style TargetType="ProgressBar">

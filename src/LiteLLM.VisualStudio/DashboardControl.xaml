@@ -30,9 +30,6 @@
    <TabItem Header="Skills">
     <local:SkillsDashboardControl x:Name="SkillsPanel"/>
    </TabItem>
-   <TabItem Header="Sessions">
-    <local:SessionSyncControl x:Name="SessionsPanel"/>
-   </TabItem>
   </TabControl>
  </Grid>
 </UserControl>

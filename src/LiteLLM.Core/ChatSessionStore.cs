@@ -107,6 +107,16 @@ public sealed class ChatSessionStore
         Normalize(document);
     }
 
+    /// <summary>Clears every conversation for the current solution and leaves the same fresh empty chat deleting
+    /// the last one leaves. Like a single delete, the placeholder is Normalize's decision so the two cannot drift.</summary>
+    public static void DeleteAll(ChatSessionDocument document)
+    {
+        if (document == null) throw new ArgumentNullException(nameof(document));
+        document.Sessions = new List<ChatSessionState>();
+        document.ActiveSessionId = Guid.Empty;
+        Normalize(document);
+    }
+
     private static void Normalize(ChatSessionDocument document, bool recoverInterrupted = false)
     {
         if (document.Version <= 0) document.Version = 1;
@@ -125,9 +135,9 @@ public sealed class ChatSessionStore
     }
 
     /// <summary>Bounds one conversation — the same rules a whole stored document goes through, because a session
-    /// that arrives from somewhere else (a Git branch, a file) is exactly as untrusted as one read from disk and
-    /// must not reach the chat list unbounded. Public so the sync pack can normalize what it imports without
-    /// writing it first and reading it back.</summary>
+    /// that arrives from somewhere else (an import file) is exactly as untrusted as one read from disk and
+    /// must not reach the chat list unbounded. Public so an import can normalize what it reads without writing it
+    /// first and reading it back.</summary>
     public static void NormalizeSession(ChatSessionState session, bool recoverInterrupted = true)
     {
         session.ExecutionBackend = string.Equals(session.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase) ? "claude" : "litellm";

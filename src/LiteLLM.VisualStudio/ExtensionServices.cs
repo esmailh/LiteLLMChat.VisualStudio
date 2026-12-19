@@ -197,6 +197,24 @@ internal sealed class ExtensionServices : IDisposable
     /// so the chat's history list is rebuilt from the document rather than patched, and the pointer it lands on is the
     /// one the chat then renders.</summary>
     internal void DeleteSession(Guid id) { ChatSessionStore.Delete(Sessions, id); SaveSessions(); }
+    /// <summary>Deletes every conversation in the current solution scope and leaves one fresh empty chat.</summary>
+    internal void DeleteAllSessions() { ChatSessionStore.DeleteAll(Sessions); SaveSessions(); }
+    /// <summary>Merges a conversation export into the current solution's document. When something changed, the
+    /// newest imported conversation becomes active so the chat shows the result the user just asked for; unchanged
+    /// files leave the pointer and the document alone.</summary>
+    internal SessionImportResult ImportSessions(string json)
+    {
+        var result = SessionTransfer.Import(Sessions, json);
+        if (!result.HasChanges) return result;
+        var newest = result.ImportedIds
+            .Select(id => Sessions.Sessions.FirstOrDefault(session => session.Id == id))
+            .Where(session => session != null)
+            .OrderByDescending(session => session!.UpdatedUtc)
+            .FirstOrDefault();
+        if (newest != null) Sessions.ActiveSessionId = newest.Id;
+        SaveSessions();
+        return result;
+    }
     internal async Task RefreshAsync(CancellationToken token)
     {
         foreach (var server in Settings.Servers.Where(x => x.Enabled))

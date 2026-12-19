@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -15,6 +16,7 @@ using EnvDTE;
 using LiteLLM.Core;
 using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.Win32;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -144,9 +146,10 @@ public partial class ChatControl : UserControl, IAgentView
         // Narrow keeps the row inside the one star column rather than spanning the Auto column beside it: a child that
         // spans into an Auto column is measured against the whole pane instead of the column, so the row came out wider
         // than the window it was in.
-        Grid.SetRow(HeaderTools, 1); Grid.SetColumn(HeaderTools, 1); Grid.SetColumnSpan(HeaderTools, 2);
-        HeaderTools.Margin = new Thickness(0, 10, 0, 0);
-        SessionBox.MaxWidth = narrow ? available : 180;
+        Grid.SetRow(SessionBar, 1); Grid.SetColumn(SessionBar, 1); Grid.SetColumnSpan(SessionBar, 2);
+        SessionBar.Margin = new Thickness(0, 10, 0, 0);
+        SessionBar.MaxWidth = available;
+        SessionBox.MaxWidth = narrow ? Math.Max(160, available - 16) : 240;
         ModelBox.MaxWidth = narrow ? available : 200;
         if (VariantBox != null) VariantBox.MaxWidth = narrow ? available : 130;
 
@@ -432,7 +435,7 @@ public partial class ChatControl : UserControl, IAgentView
         (Services.Settings.McpServers ?? new List<McpServerConfiguration>())
             .Any(server => server != null && server.Enabled && server.AppliesTo(root) &&
                            !(Services.Mcp.StatusOf(server.Id)?.Connected ?? false));
-    private void ReloadSessions() { SessionBox.ItemsSource = null; SessionBox.ItemsSource = Services.Sessions.Sessions; SessionBox.SelectedValuePath = "Id"; SessionBox.SelectedValue = Services.Sessions.ActiveSessionId; RefreshDeleteButton(_generation != null); }
+    private void ReloadSessions() { SessionBox.ItemsSource = null; SessionBox.ItemsSource = Services.Sessions.Sessions; SessionBox.SelectedValuePath = "Id"; SessionBox.SelectedValue = Services.Sessions.ActiveSessionId; RefreshSessionButtons(_generation != null); }
     private void ReloadModels()
     {
         if (ModelBox == null) return;
@@ -1590,7 +1593,7 @@ public partial class ChatControl : UserControl, IAgentView
         StopButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
         SendButton.Visibility = value ? Visibility.Collapsed : Visibility.Visible;
         SendButton.IsEnabled = !value && Composer.Text.Trim().Length > 0;
-        RefreshDeleteButton(value);
+        RefreshSessionButtons(value);
         // The placeholder is this method's own, so it is this method that takes it down: an outcome ("Stopped",
         // an error) is written before the turn's finally runs, and a turn that ends without one — /compact is
         // the one that sends no request and so has no reply to report — would otherwise leave the window saying
@@ -1614,12 +1617,20 @@ public partial class ChatControl : UserControl, IAgentView
         ReloadModels();   // last, because it has the more important thing to say when no server is configured
         Composer.Focus();
     }
-    /// <summary>Live only when there is something to delete. An empty conversation is already what deleting it would
-    /// leave behind, so a Delete button that stayed live there would be one more silent no-op in a pane that keeps
-    /// having to apologise for them. Takes the busy flag as an argument rather than reading <c>_generation</c>:
+    /// <summary>Live only when the action would change something. An empty conversation is already what deleting it
+    /// would leave behind, so buttons that stayed live there would be silent no-ops in a pane that keeps having to
+    /// apologise for them. Takes the busy flag as an argument rather than reading <c>_generation</c>:
     /// <c>SetBusy(true)</c> runs one statement before <c>_generation</c> is assigned, so reading it here would call a
     /// turn that is just starting a turn that is not running.</summary>
-    private void RefreshDeleteButton(bool busy) => DeleteChatButton.IsEnabled = !busy && Services.ActiveSession.HasMessages;
+    private void RefreshSessionButtons(bool busy)
+    {
+        var sessions = Services.Sessions.Sessions.Where(session => session != null).ToList();
+        var anyContent = sessions.Any(session => session.HasMessages);
+        DeleteChatButton.IsEnabled = !busy && Services.ActiveSession.HasMessages;
+        ExportButton.IsEnabled = !busy && anyContent;
+        ImportButton.IsEnabled = !busy;
+        DeleteAllButton.IsEnabled = !busy && (sessions.Count > 1 || anyContent);
+    }
 
     /// <summary>Deletes the conversation on screen — the one the history drop-down is showing, which is what lets this
     /// be one header action instead of a × on every row. It asks first, the way removing a server does in the
@@ -1636,6 +1647,176 @@ public partial class ChatControl : UserControl, IAgentView
         RenderSession();
         ReloadModels();   // last, for the same reason Clear runs it last: with no server it has the more important thing to say
         if (Services.Models.Count > 0) StateText.Text = "Conversation deleted";
+        Composer.Focus();
+    }
+
+    /// <summary>Exports one conversation or all of them as a plain-text JSON file. The menu sits below the header
+    /// button because the header is at the top of the tool window; both entries are disabled when there is nothing
+    /// with a message to write.</summary>
+    private void Export_Click(object sender, RoutedEventArgs e)
+    {
+        if (_generation != null) return;
+        var active = Services.ActiveSession;
+        var all = Services.Sessions.Sessions
+            .Where(session => session != null && session.HasMessages)
+            .OrderByDescending(session => session.UpdatedUtc)
+            .ToList();
+        var menu = Menu(
+            Item("Export this conversation…", () => ExportConversations(new List<ChatSessionState> { active }, DefaultExportName(active.Title)), active.HasMessages),
+            Item("Export all conversations (" + all.Count + ")…", () => ExportConversations(all, DefaultExportName("")), all.Count > 0));
+        menu.PlacementTarget = ExportButton;
+        menu.Placement = PlacementMode.Bottom;
+        ExportButton.ContextMenu = menu;
+        menu.IsOpen = true;
+    }
+
+    private static string DefaultExportName(string? title)
+    {
+        var stamp = DateTime.Now.ToString("yyyy-MM-dd-HHmm");
+        if (string.IsNullOrWhiteSpace(title)) return "litellm-conversations-" + stamp + ".json";
+        var slug = new string(title!.Trim().Select(ch => char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' ? ch : '-').ToArray());
+        while (slug.Contains("--")) slug = slug.Replace("--", "-");
+        slug = slug.Trim('-');
+        if (slug.Length > 40) slug = slug.Substring(0, 40).Trim('-');
+        if (slug.Length == 0) slug = "conversation";
+        return "litellm-" + slug + "-" + stamp + ".json";
+    }
+
+    private void ExportConversations(IReadOnlyList<ChatSessionState> sessions, string defaultName)
+    {
+        if (sessions.Count == 0) { StateText.Text = "There are no conversations to export."; return; }
+        try
+        {
+            var dialog = new SaveFileDialog
+            {
+                Title = "Export conversations (plain text JSON)",
+                FileName = defaultName,
+                Filter = "LiteLLM conversation export (*.json)|*.json|All files (*.*)|*.*",
+                DefaultExt = ".json",
+                AddExtension = true,
+                OverwritePrompt = true
+            };
+            if (dialog.ShowDialog() != true) return;
+            File.WriteAllText(dialog.FileName, SessionTransfer.Export(sessions, DateTime.UtcNow), new UTF8Encoding(false));
+            Services.Log("Exported " + sessions.Count + " conversation(s) to " + dialog.FileName);
+            MessageBox.Show(
+                "Exported " + sessions.Count + (sessions.Count == 1 ? " conversation." : " conversations.") +
+                Environment.NewLine + Environment.NewLine +
+                "The file is plain text: it contains prompts, replies, tool output and added project folders. Keep it somewhere you trust.",
+                "Export conversations", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (Services.Models.Count > 0) StateText.Text = "Exported " + sessions.Count + (sessions.Count == 1 ? " conversation" : " conversations");
+        }
+        catch (Exception ex)
+        {
+            Services.Log("Conversation export failed: " + ex);
+            StateText.Text = "Conversation export failed";
+            MessageBox.Show("Could not export the conversations.\n\n" + ex.Message, "Export conversations", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    /// <summary>Imports a JSON export into the current solution's document. The file is untrusted, so reading is
+    /// bounded before parsing and every conversation goes through the store's normalization; the report says what
+    /// landed, what was already newer locally, and what did not fit rather than importing silently.</summary>
+    private void Import_Click(object sender, RoutedEventArgs e)
+    {
+        if (_generation != null) { StateText.Text = "Wait for the running turn to finish before importing conversations."; return; }
+        try
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "Import conversations",
+                Filter = "LiteLLM conversation export (*.json)|*.json|All files (*.*)|*.*",
+                CheckFileExists = true
+            };
+            if (dialog.ShowDialog() != true) return;
+            var json = ReadBoundedImportFile(dialog.FileName, out var readError);
+            if (json == null)
+            {
+                var error = readError ?? "The file could not be read.";
+                StateText.Text = error;
+                MessageBox.Show("Could not import the file.\n\n" + error, "Import conversations", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var result = Services.ImportSessions(json);
+            if (!string.IsNullOrEmpty(result.Error))
+            {
+                Services.Log("Conversation import rejected: " + result.Error);
+                StateText.Text = result.Error;
+                MessageBox.Show("Could not import the file.\n\n" + result.Error, "Import conversations", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (result.HasChanges)
+            {
+                _activeTurn = null; _lastExchange = null; _live = null; _follow = true;
+                RenderSession();
+                ReloadModels();
+            }
+
+            var lines = new List<string>();
+            if (result.HasChanges)
+                lines.Add("Imported " + result.Imported + (result.Imported == 1 ? " conversation" : " conversations") +
+                          ": " + result.Added + " added, " + result.Updated + " updated.");
+            else
+                lines.Add("No conversations were added or updated.");
+            if (result.Unchanged > 0) lines.Add(result.Unchanged + (result.Unchanged == 1 ? " conversation is already up to date." : " conversations are already up to date."));
+            if (result.Skipped > 0) lines.Add(result.Skipped + (result.Skipped == 1 ? " conversation was" : " conversations were") + " skipped because this solution already has " + ChatStateLimits.MaxSessions + " conversations. Delete a conversation and import again.");
+            lines.AddRange(result.Problems);
+            Services.Log("Conversation import: " + result.Added + " added, " + result.Updated + " updated, " + result.Unchanged + " unchanged, " + result.Skipped + " skipped, " + result.Problems.Count + " problem(s).");
+            MessageBox.Show(string.Join(Environment.NewLine, lines), "Import conversations", MessageBoxButton.OK,
+                result.Skipped > 0 || result.Problems.Count > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+            if (result.HasChanges)
+            {
+                if (Services.Models.Count > 0) StateText.Text = "Imported " + result.Imported + (result.Imported == 1 ? " conversation" : " conversations");
+                Composer.Focus();
+            }
+        }
+        catch (Exception ex)
+        {
+            Services.Log("Conversation import failed: " + ex);
+            StateText.Text = "Conversation import failed";
+            MessageBox.Show("Could not import the file.\n\n" + ex.Message, "Import conversations", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private static string? ReadBoundedImportFile(string path, out string? error)
+    {
+        error = null;
+        using var reader = new StreamReader(path, Encoding.UTF8, true);
+        var builder = new StringBuilder();
+        var buffer = new char[8192];
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (builder.Length + read > SessionTransfer.MaxImportChars)
+            {
+                error = "The file is too large to import.";
+                return null;
+            }
+            builder.Append(buffer, 0, read);
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>Deletes every conversation in the current solution scope after one confirmation. The draft in the
+    /// composer is kept, as it is for a single delete: it is the message being written, not part of the history.</summary>
+    private void DeleteAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_generation != null) { StateText.Text = "Wait for the running turn to finish before deleting conversations."; return; }
+        var sessions = Services.Sessions.Sessions.Where(session => session != null).ToList();
+        if (sessions.Count == 0) return;
+        var whats = sessions.Count == 1 ? "the conversation" : "all " + sessions.Count + " conversations";
+        if (MessageBox.Show(
+                "Delete " + whats + " for this solution? This cannot be undone." + Environment.NewLine + Environment.NewLine +
+                "Export them first if you may need them again.",
+                "Delete all conversations", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+
+        Services.DeleteAllSessions();
+        _activeTurn = null; _lastExchange = null; _live = null; _follow = true;
+        RenderSession();
+        ReloadModels();
+        if (Services.Models.Count > 0) StateText.Text = "All conversations deleted";
         Composer.Focus();
     }
 

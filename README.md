@@ -7,7 +7,11 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete user-facing feature guide,
 
 A native WPF VSIX for chatting with any OpenAI-compatible LiteLLM gateway without leaving Visual Studio. It supports multiple servers, model discovery, streaming, reasoning display, read and edit tools, a browser window the agent drives and stays signed in to, VS Code–style context attachments, project folders a conversation can reach beyond the solution, MCP servers, Agent Skills, a Claude Code backend, diagnostics, DPAPI-protected API keys, and a local conversation history.
 
-## Current release — 1.8.25 (2026-12-15)
+## Current release — 1.8.26 (2026-12-19)
+
+Version **1.8.26** modernizes the Chat header and its conversation toolbar with native Visual Studio theme tokens: the session picker is a rounded, glyph-led drop-down, and the prompt list, New chat, Delete, Export, Import, Delete all and Project actions share one quiet toolbar strip with a wrapping layout for narrow panes. **Export** writes the current conversation or every non-empty conversation to a plain-text JSON file; **Import** reads that file back, normalizes each conversation as untrusted input, merges by id keeping the newer `UpdatedUtc`, and reports added, updated, unchanged and skipped conversations without evicting local chats past the 20-conversation limit. **Delete all** removes every conversation for the current solution after confirmation and leaves one fresh empty chat. The Dashboard **Sessions** tab and its Git sync backend, settings and tests have been removed.
+
+## Previously — 1.8.25 (2026-12-15)
 
 Version **1.8.25** lets the agent's browser keep a login form's username and password the way a browser password manager does, but locally and protected with Windows DPAPI. When the user signs in inside the agent's own Chromium window, the extension captures the submitted form and stores the username and password for that exact `scheme://host[:port]` origin in `%LOCALAPPDATA%\LiteLLM.VisualStudio\browser-credentials.json`, with both fields DPAPI-encrypted for the current Windows account. On a later visit to the same origin, the login form is filled automatically; fields that already contain text and a different typed username are never overwritten, and forms with several visible password fields are left alone. The credentials never enter the chat, the transcript, the log, or a tool result — only a sentence naming the site is shown — and saved entries are removed by deleting `browser-credentials.json`. The existing persistent profile still keeps normal cookies and sign-ins as before.
 
@@ -115,7 +119,7 @@ The current installer is **`LiteLLM.VisualStudio.vsix`**. Version numbers are ma
 - Retains the 300000-character maximum; a smaller model can receive a lower estimated allowance after reserving response space and headroom.
 - Includes optional RTK Git-output filtering, local EXE MCP imports, confirmed Git/GitLab workflows, Claude progress/authentication diagnostics and the reliability fixes described below.
 
-**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.25** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
+**Install or update:** close Visual Studio, run `LiteLLM.VisualStudio.vsix`, complete the VSIX Installer and reopen Visual Studio. Verify **1.8.26** under **Extensions > Manage Extensions > Installed**. Do not choose an older filename-suffixed copy. Updating the installer does not update a running IDE automatically.
 
 ## Requirements
 
@@ -157,7 +161,7 @@ The header and the composer reflow with the pane. Below about 820px the conversa
 - **Verification and safety:** explicit build outcomes, same-round test gating, dispatch-time permission checks, fail-closed approvals and linked-path rejection for workspace file tools.
 - **Session reliability:** saving a running turn no longer cancels it; interrupted-turn recovery occurs on load.
 
-These describe the **1.8.25** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
+These describe the **1.8.26** source/release. The installer keeps the stable name **LiteLLM.VisualStudio.vsix**; its version is recorded in the project and manifest. Builds and unit tests do not replace manual IDE, OAuth or provider checks.
 
 ## Model-aware request budgeting (LiteLLM)
 
@@ -276,17 +280,15 @@ A conversation is not limited to the folder the solution lives in. **Project** i
 - **On the Claude backend** each added folder is handed to the CLI as `--add-dir` and named in the prompt, so Claude's own tools can reach it.
 - **Removing is immediate but not destructive.** Taking a folder out of the list stops further reads and writes there; edits already applied stay applied, and each one is still listed among the turn's changes with its own Undo.
 
-## Conversations in Git
+## Conversation export, import and delete-all
 
-**Dashboard > Sessions** copies conversations to a branch you own and reads them back. It is the answer to closing the laptop: the chats stop being a file only this machine has.
+The chat header's conversation toolbar carries **Export**, **Import** and **Delete all** beside the picker and the single-conversation actions.
 
-- **Configure it once.** The address, branch and authentication are saved with the rest of the settings, in `settings.json`; a token is kept DPAPI-protected, not in the clear. **Test connection** reads the branch list without writing anything, and the picker under the branch box fills from it.
-- **The push is not in your checkout.** A dedicated clone under `%LOCALAPPDATA%\LiteLLM.VisualStudio\session-sync` is where Git runs, so a push can never stage or touch the solution's working tree. Only `sessions/` and `sessions.json` are added, so a branch that also holds other files keeps them.
-- **The branch name is yours or the clock's.** Empty means `sessions/yyyy-MM-dd-HH-mm-ss` in local time. A new name is created empty; an existing one gets one commit on top. The push is a normal fast-forward, never a force, and a branch that moved in the meantime is reported rather than overwritten.
-- **What travels is what is listed.** The card above the buttons lists every conversation the push will write, with its turn and message counts. Empty conversations are left out, and **Include conversations from every solution on this machine** widens the list beyond the open solution — off by default, because one solution's chats are not another solution's business.
-- **A pull adds and updates, never deletes.** A conversation is matched by id and the newer `UpdatedUtc` wins, so a chat edited here is not replaced by an older copy from the branch. The 20-conversation limit is enforced on import: what does not fit is skipped and counted.
-- **The token is one choice of three.** The Git credential manager needs no secret here, a personal access token is stored protected and sent as a header, and SSH uses the key ssh already has. Every Git command runs with `GIT_TERMINAL_PROMPT=0`, so a missing credential fails with a sentence instead of waiting at a prompt that has no window.
-- **Plain text is the format.** A pushed conversation is readable JSON: prompts, replies, tool output, attachment previews, plans and added folder paths included. The page says this beside the list. Treat the repository's access as the same decision as the conversation's contents.
+- **Export** offers the current conversation or every non-empty conversation for this solution and writes one readable JSON file with a format marker and version. The file is plain text: prompts, replies, tool output, attachment previews, plans and added folder paths are all included, and the dialog and result say so.
+- **Import** reads that JSON file back into the current solution. It accepts the format and version it knows, bounds the file size and conversation count, normalizes every conversation through the same limits as stored sessions, recovers interrupted turns as cancelled, and reports added, updated, unchanged, skipped and unreadable entries.
+- **A merge adds and updates, never deletes or evicts.** A conversation is matched by id and the newer `UpdatedUtc` wins; an older copy is left alone. The 20-conversation limit is enforced when adding new chats, so what does not fit is skipped and counted rather than pushing out a local chat.
+- **Delete all** removes every conversation for the current solution after one confirmation and leaves one fresh empty chat. The composer draft is kept, as it is for deleting a single conversation.
+- **The Dashboard has no Sessions page.** Git sync and its repository settings were removed from the UI and backend; conversation transfer is local JSON files only.
 
 ## Tools
 
