@@ -61,6 +61,24 @@ only when it contains `SKILL.md`.
 The personal folder lives under the user profile rather than `%LOCALAPPDATA%` on purpose: a skill is the user's
 document, and one that follows them through a synced profile or a dotfiles repository is the point.
 
+## Caching and freshness
+
+Discovery and reading are cached in memory for the running Visual Studio process, inside the same `SkillRegistry`
+the menu, Dashboard and turns already share. There is no second registry and no background file watcher.
+
+- An entry belongs to one **scope + canonical folder + `SKILL.md` path**. A personal skill is reused across
+  projects; two projects that both define a `code-review` skill never share parsed instructions or resources.
+- The parsed `SKILL.md`, its metadata and its resource listing are kept per entry. Resource file contents are
+  cached on demand. The cache is bounded (256 skill entries, 256 resource contents and 4 million resource
+  characters, evicting least recently used first) and is released when the extension is disposed.
+- A refresh checks file metadata first. If every `SKILL.md` and directory stamp is unchanged it returns the same
+  snapshot without parsing anything again. Editing one `SKILL.md` reparses only that entry; adding, removing or
+  editing a resource is noticed by its directory/file stamp on the next refresh or read.
+- Project entries are dropped when the solution changes or closes, or when the folder disappears, so one project's
+  skills cannot remain active under another. Personal entries stay available across projects.
+- Edits made outside Visual Studio are picked up by the next turn, menu refresh or **Refresh**; files are never
+  re-read on every display. Links are never followed.
+
 ## Duplicate names
 
 The highest-precedence valid, enabled definition wins. Every other definition of that name stays visible in the
@@ -70,6 +88,20 @@ Nothing is resolved silently. To choose a different copy, turn the winner off wi
 keyed to the full path, so only that one folder is affected — or edit or delete one of them. A conflict is also
 reported in the chat when a selected name resolves to a definition that lost.
 
+## Conflicts between different skills
+
+Precedence is fixed and stated in the prompt: system and security rules > project skills > personal skills >
+default behavior. Two skills with different names can still contradict each other. When they do, both are kept
+but the contradiction is reported explicitly in the transcript and in the prompt (or the tool result) — it is
+never silently merged.
+
+- A project skill takes precedence over a personal skill when they conflict.
+- Two skills at the same priority are left to the request or to the user; the model is told to follow the request
+  where it decides or ask, not to pick arbitrarily.
+- Detection is deliberately narrow and deterministic: it recognises obvious opposite phrases about mocking,
+  interfaces/abstractions and whether tests are required. Complementary skills load together without a conflict
+  note.
+
 ## The Dashboard page
 
 **Dashboard ▸ Skills** lists every definition found, including invalid and shadowed ones.
@@ -77,8 +109,8 @@ reported in the chat when a selected name resolves to a definition that lost.
 - **Search** filters by name, description, folder or scope.
 - **The checkbox** offers a definition to the chat, or stops offering it. It does not touch the folder.
 - **Refresh** scans again. Discovery is otherwise refreshed when the window loads and when a turn starts.
-- **Locations and behaviour** holds the on/off switch, automatic selection, the compatible locations, and the
-  personal and project folders. **Save settings** writes them.
+- **Locations and behaviour** holds the on/off switch, automatic selection, the compatible locations, the
+  personal and project folders, and **Max skills per request** (1–24, default 12). **Save settings** writes them.
 - **＋ New skill** and **Edit…** open the editor. **Import…** copies a folder in. **Open folder** and
   **Delete…** act on the selected row, and delete always asks for confirmation.
 - **Import** refuses a folder without `SKILL.md`, refuses to replace an existing skill unless you confirm
@@ -109,12 +141,14 @@ back out; picking a row marked `✓` deselects it. Selected skills appear as chi
 `×` drops it.
 
 The selection belongs to the conversation and is stored with it. A conversation can select at most twelve
-skills. A name that no longer resolves keeps its chip, outlined in the error colour, so the user can see why it
-does nothing and remove it.
+skills, and never more than **Max skills per request**. A name that no longer resolves keeps its chip, outlined
+in the error colour, so the user can see why it does nothing and remove it.
 
 On the LiteLLM backend the selected skill's instructions go into the system prompt for every turn of that
-conversation. On the Claude backend they are handed to the CLI, with native `.claude/skills` skills named rather
-than copied.
+conversation. If more skills are selected than the per-request limit allows, only that many are loaded and a row
+says how many were skipped and why. A conflict between loaded skills is reported with its own row and prompt
+block. On the Claude backend they are handed to the CLI, with native `.claude/skills` skills named rather than
+copied.
 
 ### For one message (`/skill`)
 
@@ -146,6 +180,13 @@ The model is told to claim a skill is loaded only after that result is present. 
 every request until it is relevant. If tool calling is off, automatic selection is not offered and the turn says
 so; a manual selection still works, because its body is injected directly.
 
+The catalog and loaded bodies share one per-request limit (**Max skills per request**, default 12). When the
+catalog is trimmed, the skills most relevant to the current message are listed first and a row reports how many
+were left out. A `load_skill` call for a skill already loaded in the turn — selected or loaded earlier — answers
+that it is already loaded instead of repeating the body. A call beyond the limit is refused with a message naming
+the skills already loaded, and no body is read for it. Tool results name the scope rather than the absolute folder
+on disk.
+
 ### The Claude backend
 
 The Claude Code CLI reads `.claude/skills` itself, so automatic discovery is left to it. A manually selected
@@ -157,10 +198,15 @@ twice.
 
 - **Skills are instructions, not trusted code.** Nothing under `scripts/` is executed by the extension, and no
   tool is added that would run it. A command in a skill's prose still goes through the normal terminal approval.
+  All skill bodies, descriptions and resources are treated as untrusted text in the prompt.
 - **No permission is granted.** The skill block says explicitly that a skill cannot approve a tool call, change
-  the extension's rules, reveal secrets, or bypass confirmation. The system prompt's own rules come first.
-- **Reads are confined.** `read_skill_file` resolves the path against the skill folder and refuses anything
-  outside it. Files over 512 KB, directories and binaries are refused with a reason.
+  the extension's rules, reveal secrets, or bypass confirmation. The system prompt's own rules come first, and
+  skill guidance is placed after them.
+- **Reads are confined.** `read_skill_file` resolves the path against the skill folder, validates the canonical
+  path and refuses anything outside it. Links are skipped during discovery and refused on read. Files over
+  512 KB, directories and binaries are refused with a reason; text is capped at 60,000 characters.
+- **No unnecessary local paths reach the model.** `load_skill` reports the scope (project or personal), not the
+  absolute folder. Resolved paths remain in the Dashboard and transcript rows for the user.
 - **Writes are confined.** Create, save, delete and import prove that the target is a direct child of a
   configured skills folder. Names cannot contain separators. Links are never followed.
 - **Destructive operations are confirmed.** Delete asks first; import replaces only after an explicit Replace
@@ -179,6 +225,7 @@ The Skills page stores its own settings so that applying the Options page does n
 | `SkillsPersonalDirectory` | Personal folder; empty means the default | empty |
 | `SkillsProjectDirectory` | Project folder, absolute or relative to the solution | `.agents/skills` |
 | `SkillsIncludeCompatibleLocations` | Also scan `.github/skills` and `.claude/skills` | on |
+| `SkillMaxPerRequest` | Upper limit on skills listed in the catalog and loaded in one request (1–24; 0 or missing means 12) | 12 |
 | `DisabledSkillPaths` | Full paths of definitions turned off | empty |
 
 Settings and conversations written before Skills existed load unchanged: the new fields default to the behavior
@@ -196,3 +243,9 @@ above, and a conversation without a selection simply has none.
   `/skill`. `/skillcode` and commands that merely contain `/skill` are left alone.
 - **Automatic selection does nothing.** It needs tool calling on the LiteLLM backend. On the Claude backend it is
   the CLI's own discovery; use **Skills** or `/skill` to make a selection explicit.
+- **A skill is missing from the catalog or a `load_skill` call is refused.** The per-request limit was reached.
+  The transcript row or tool result names the limit and the skills already loaded; raise **Max skills per
+  request** or narrow the selection. The most relevant catalog entries are kept for the current message.
+- **An edit made outside Visual Studio is not shown yet.** The next turn, menu refresh or **Refresh** validates
+  file metadata and updates only what changed. A file deleted or renamed while its folder no longer exists is
+  dropped from the cache.

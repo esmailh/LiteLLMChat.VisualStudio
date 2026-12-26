@@ -156,6 +156,7 @@ internal sealed class ExtensionServices : IDisposable
         settings.SkillsPersonalDirectory ??= "";
         if (string.IsNullOrWhiteSpace(settings.SkillsProjectDirectory))
             settings.SkillsProjectDirectory = SkillLocations.DefaultProjectDirectory;
+        settings.SkillMaxPerRequest = SkillLimits.Clamp(settings.SkillMaxPerRequest);
     }
 
     internal SkillDiscoveryOptions SkillOptions(string? solutionRoot) =>
@@ -281,6 +282,6 @@ internal sealed class ExtensionServices : IDisposable
     }
     private async Task<IVsOutputWindowPane?> GetOutputPaneAsync() { var output = (IVsOutputWindow?)await _package.GetServiceAsync(typeof(SVsOutputWindow)); if (output == null) return null; var id = PackageGuids.OutputPane; output.CreatePane(ref id, "LiteLLM", 1, 1); output.GetPane(ref id, out var pane); return pane; }
     private async Task UpdateStatusAsync() { await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(); var bar = (IVsStatusbar?)await _package.GetServiceAsync(typeof(SVsStatusbar)); if (bar != null) { var text = Models.Count > 0 ? $"LiteLLM ✓  {Models.Count} models / {Settings.Servers.Count(s => s.Enabled)} servers" : $"LiteLLM ⚠  {Settings.Servers.Count(s => s.Enabled)} servers"; bar.SetText(text); } }
-    public void Dispose() { Mcp.Dispose(); Shells.Dispose(); Browser.Dispose(); _client.Dispose(); }
+    public void Dispose() { Skills.Dispose(); Mcp.Dispose(); Shells.Dispose(); Browser.Dispose(); _client.Dispose(); }
 }
 internal static class PackageGuids { internal static readonly Guid OutputPane = new Guid("0D30360D-A923-465B-94C4-760E67C28B7A"); }

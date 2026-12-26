@@ -58,6 +58,7 @@ public partial class SkillsDashboardControl : UserControl
         ProjectBox.Text = string.IsNullOrWhiteSpace(settings.SkillsProjectDirectory)
             ? ""
             : settings.SkillsProjectDirectory;
+        MaxSkillsBox.Text = SkillLimits.Clamp(settings.SkillMaxPerRequest).ToString();
     }
 
     private async Task RefreshAsync()
@@ -248,6 +249,10 @@ public partial class SkillsDashboardControl : UserControl
         settings.SkillsPersonalDirectory = (PersonalBox.Text ?? "").Trim();
         var project = (ProjectBox.Text ?? "").Trim();
         settings.SkillsProjectDirectory = project.Length == 0 ? SkillLocations.DefaultProjectDirectory : project;
+        if (!int.TryParse((MaxSkillsBox.Text ?? "").Trim(), out var maxSkills))
+            maxSkills = SkillLimits.DefaultMaxSkillsPerRequest;
+        settings.SkillMaxPerRequest = SkillLimits.Clamp(maxSkills);
+        MaxSkillsBox.Text = settings.SkillMaxPerRequest.ToString();
         Services.Save();
         // A changed root is a changed catalog: the saved values are what the next scan reads.
         _ = RefreshAsync();

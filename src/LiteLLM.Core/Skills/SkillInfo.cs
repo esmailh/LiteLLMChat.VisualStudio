@@ -56,6 +56,12 @@ public sealed class SkillInfo
     public DateTime LastWriteUtc { get; set; }
     public long ContentLength { get; set; }
 
+    /// <summary>The registry cache that produced this definition, or null for a manually built one. The cache
+    /// identity is the scope plus the canonical folder and <c>SKILL.md</c> path, never the name alone: two
+    /// projects may both have a <c>code-review</c> skill with different instructions.</summary>
+    internal SkillRegistry? CacheOwner { get; set; }
+    internal string CacheKey { get; set; } = "";
+
     public bool IsValid => string.IsNullOrEmpty(Error);
 
     /// <summary>A definition that can actually be offered to a model.</summary>

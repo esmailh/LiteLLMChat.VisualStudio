@@ -86,7 +86,7 @@ public static class SkillTools
     /// <summary>Runs one call. Every failure is a result, not an exception: the announced call still needs an
     /// answer, and a model that is told what was wrong can correct it.</summary>
     public static SkillToolResult Execute(SkillRegistrySnapshot snapshot, string name, string? arguments,
-        CancellationToken token)
+        CancellationToken token, SkillLoadBudget? budget = null)
     {
         token.ThrowIfCancellationRequested();
         snapshot ??= SkillRegistrySnapshot.Empty;
@@ -104,7 +104,7 @@ public static class SkillTools
             if (skill == null) return Failed(name, Unavailable(snapshot, skillName));
 
             if (string.Equals(name, LoadSkill, StringComparison.Ordinal))
-                return Load(skill, token);
+                return Load(skill, token, budget);
             if (string.Equals(name, ReadSkillFile, StringComparison.Ordinal))
                 return Read(skill, args, token);
             return Failed(name, "The tool '" + name + "' is not a skill tool.");
@@ -116,9 +116,31 @@ public static class SkillTools
         }
     }
 
-    private static SkillToolResult Load(SkillInfo skill, CancellationToken token)
+    private static SkillToolResult Load(SkillInfo skill, CancellationToken token, SkillLoadBudget? budget)
     {
         token.ThrowIfCancellationRequested();
+        if (budget != null)
+        {
+            // Already active in this request (a manual selection or an earlier load_skill): answering with the
+            // body again would spend the same instructions twice in the context.
+            if (budget.IsLoaded(skill.Name))
+                return new SkillToolResult
+                {
+                    Summary = "Skill · " + skill.Name + " already loaded",
+                    Content = "The skill '" + skill.Name + "' is already loaded in this request; its instructions " +
+                              "are above and were not repeated. Use read_skill_file only if a resource file is needed."
+                };
+            var limitError = budget.LimitError(skill);
+            if (limitError.Length > 0)
+                return new SkillToolResult
+                {
+                    Summary = "Skill · " + skill.Name + " not loaded · per-request limit reached",
+                    Ok = false,
+                    Content = limitError + " Use the skills already loaded, or let the user select this one " +
+                              "instead or raise 'Max skills per request' in the Dashboard's Skills tab."
+                };
+        }
+
         if (!SkillContent.TryReadBody(skill, out var body, out var truncated, out var error))
             return new SkillToolResult
             {
@@ -130,7 +152,10 @@ public static class SkillTools
         var text = new StringBuilder();
         text.Append("Skill: ").Append(skill.Name).Append('\n');
         text.Append("Scope: ").Append(skill.Scope == SkillScope.Project ? "project" : "personal").Append('\n');
-        text.Append("Location: ").Append(SkillLocations.DisplayPath(skill.Directory)).Append('\n');
+        // The model addresses skills and resources by name, so the absolute local folder is not needed here and
+        // would only reveal the user's filesystem layout to the request.
+        text.Append("Location: ").Append(skill.Scope == SkillScope.Project ? "project skills" : "personal skills")
+            .Append('\n');
         if (skill.Description.Length > 0) text.Append("Description: ").Append(skill.Description).Append('\n');
         text.Append('\n');
         if (body.Length == 0) text.Append("(This skill has no instructions beyond its metadata.)\n");
@@ -148,10 +173,41 @@ public static class SkillTools
             text.Append("\nThe instructions were shortened to ").Append(SkillContent.MaxBodyChars)
                 .Append(" characters by the extension.\n");
 
+        IReadOnlyList<SkillGuidanceConflict> conflicts = Array.Empty<SkillGuidanceConflict>();
+        if (budget != null)
+        {
+            var decision = budget.Reserve(skill, SkillConflictDetector.Combine(skill, body), out var reserveError);
+            if (decision == SkillLoadDecision.AlreadyLoaded)
+                return new SkillToolResult
+                {
+                    Summary = "Skill · " + skill.Name + " already loaded",
+                    Content = "The skill '" + skill.Name + "' is already loaded in this request; its instructions " +
+                              "are above and were not repeated. Use read_skill_file only if a resource file is needed."
+                };
+            if (decision == SkillLoadDecision.LimitReached)
+                return new SkillToolResult
+                {
+                    Summary = "Skill · " + skill.Name + " not loaded · per-request limit reached",
+                    Ok = false,
+                    Content = reserveError
+                };
+            conflicts = budget.ConflictsInvolving(skill.Name);
+            if (conflicts.Count > 0)
+            {
+                text.Append("\nSkill conflicts (resolve explicitly; do not merge contradictory guidance)\n");
+                text.Append("System and security rules come first. Among skills, project skills take precedence over " +
+                            "personal skills. Two loaded skills at the same priority that contradict each other are " +
+                            "not merged: follow the request where it decides or ask the user.\n");
+                foreach (var conflict in conflicts)
+                    text.Append("- ").Append(conflict.Summary).Append('\n');
+            }
+        }
+
         return new SkillToolResult
         {
             Content = text.ToString(),
-            Summary = "Skill · " + skill.Name + " loaded" + (truncated ? " (shortened)" : "")
+            Summary = "Skill · " + skill.Name + " loaded" + (truncated ? " (shortened)" : "") +
+                      (conflicts.Count > 0 ? " · " + conflicts.Count + " conflict" + (conflicts.Count == 1 ? "" : "s") + " noted" : "")
         };
     }
 

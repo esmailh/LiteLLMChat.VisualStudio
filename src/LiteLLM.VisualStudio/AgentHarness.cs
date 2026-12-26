@@ -103,6 +103,9 @@ internal sealed class AgentHarness
     private async Task RunTurnAsync(CancellationToken token)
     {
         _services.ApplyOptions();
+        // A plan belongs to one turn. Leaving the previous turn's plan in place when Skills are turned off, or
+        // when discovery fails, would carry that turn's loaded bodies into a request that asked for none.
+        _skillPlan = SkillPlan.None;
         // Read once per turn, not once per round: the files are the same for the whole turn, and re-reading them
         // on every request would be three file reads for text that cannot have changed underneath us. A null root
         // yields "", so a solution that is not open costs the request nothing.
@@ -192,8 +195,11 @@ internal sealed class AgentHarness
             {
                 _view.Phase = "Reading skills";
                 var snapshot = await _services.PrepareSkillsAsync(solutionRoot, token).ConfigureAwait(true);
-                _skillPlan = SkillPrompt.Build(snapshot, _services.ActiveSession.SelectedSkills,
-                    _services.Settings.SkillAutomatic, _services.Settings.EnableToolCalling);
+                // The current message ranks the catalog when the per-request limit trims it: the skills most
+                // likely relevant are kept first instead of whichever happen to sort alphabetically.
+                _skillPlan = SkillPrompt.Build(snapshot, _session.SelectedSkills,
+                    _services.Settings.SkillAutomatic, _services.Settings.EnableToolCalling,
+                    _services.Settings.SkillMaxPerRequest, CurrentUserMessage());
                 foreach (var row in _skillPlan.Rows)
                     _view.AddToolNote("skill", row.Summary, row.Ok, null, row.Detail, null);
             }
@@ -654,7 +660,7 @@ internal sealed class AgentHarness
         else if (SkillTools.Handles(call.Name))
         {
             var skillResult = _skillPlan.OffersTools
-                ? SkillTools.Execute(_skillPlan.Snapshot, call.Name, call.Arguments, token)
+                ? SkillTools.Execute(_skillPlan.Snapshot, call.Name, call.Arguments, token, _skillPlan.Budget)
                 : new SkillToolResult
                 {
                     Content = "No skill is available to this turn, so the call was not run. The skills extension is " +

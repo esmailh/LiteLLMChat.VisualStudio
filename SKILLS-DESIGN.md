@@ -40,9 +40,40 @@ Every other definition with that name is marked *shadowed* and shown with its pa
 The user resolves a conflict by disabling the definition they do not want (enabled state is keyed by
 full path, not by name) or by editing/removing one of them.
 
-Refresh avoids repeated reads: the registry records a signature made from each discovered
-`SKILL.md` path, length and last-write time plus the disabled-path set. A refresh with an unchanged
-signature returns the cached snapshot without reading files.
+## Caching
+
+There is one `SkillRegistry` in `ExtensionServices`, shared by the Dashboard, the composer menu, skill
+preparation and the skill tools. No second registry exists and nothing subscribes to a `FileSystemWatcher`;
+freshness comes from metadata validation, so a lost notification cannot leave stale content in play.
+
+Cache entries are keyed by **scope + canonical folder + canonical `SKILL.md` path**, never by name alone.
+Each entry holds the parsed frontmatter/body, content metadata, resource listing and per-file directory
+stamps. Because the key includes the canonical path, two projects with same-named skills get separate
+entries, and a personal skill's entry can be reused across projects without ever answering for a project
+skill.
+
+- **Refresh fast path.** `Refresh` computes a signature over roots, each child directory's path, the
+  `SKILL.md` length/last-write time and the disabled-path set. An unchanged signature still validates
+  resource directory/file stamps; if they are unchanged too, the same snapshot is returned and no
+  `SKILL.md` is read. A changed signature rescans, reusing each entry whose metadata still matches so only
+  a changed `SKILL.md` is reparsed.
+- **Resource changes.** Directory stamps catch added/removed/renamed resources; per-file length/last-write
+  stamps catch edits. Enumeration is built off to the side and committed atomically, so cancellation or a
+  failed listing never leaves a torn listing marked complete. A resource read also validates metadata
+  before returning cached content, so an edit is seen even before the next refresh.
+- **Bounds and lifetime.** The cache is bounded to 256 skill entries, 256 resource contents and 4 million
+  resource characters, evicting least recently used entries. Operations are serialized under one lock.
+  `Dispose` clears entries/resources and refuses further scans; snapshots still fall back to direct disk
+  reads after disposal. `CacheStats` exposes entry/resource counts and actual `SKILL.md` parse/resource
+  read counts for deterministic tests.
+- **Scope isolation.** Project entries not seen in the current scan are pruned when the solution changes,
+  closes or a folder disappears. Personal entries remain available across projects (and are dropped when
+  their folder disappears). `SkillContent.TryReadBody` / `TryReadResource` read through the owning cache so
+  bodies and resources are reused; a manually built `SkillInfo` has no owner and keeps the direct disk path.
+
+`SkillMaxPerRequest` in `UserSettings` is the configurable per-request limit (clamped to 1–24, default 12;
+0/missing keeps the old behavior). `SkillRegistry` skips links during discovery, and cached reads reject a
+folder or `SKILL.md` that became a link after discovery.
 
 ## Validation
 
@@ -56,15 +87,17 @@ Agent Skills specification:
 
 Unknown keys are ignored for forward compatibility. A malformed file produces a visible row with the
 reason; it is never offered to a model. Path traversal in a skill's own directory is irrelevant to
-discovery, but every resource read is confined to that directory by `PathGuard`.
+discovery, but every resource read is confined to that directory by `PathGuard` (canonical path, segment
+boundary and reparse-point checks). Resource enumeration holds per-skill bounds (`MaxResourcesPerSkill = 200`,
+`MaxResourceDepth = 6`) and reports clipped lists as warnings rather than silently dropping files.
 
 ## Invocation
 
 ### LiteLLM (automatic)
 
-Before the first round `AgentHarness` prepares a registry snapshot for the solution and resolves the
-conversation's `SelectedSkills`. Automatic mode sends only the *catalog* (name + description) in the
-system prompt and offers two tools:
+Before the first round `AgentHarness` resets the turn's skill plan, prepares a registry snapshot for the
+solution and resolves the conversation's `SelectedSkills`. Automatic mode sends only the *catalog* (name +
+description) in the system prompt and offers two tools:
 
 - `load_skill(name)` — returns the `SKILL.md` body and its resource listing.
 - `read_skill_file(name, path)` — reads a bounded text file inside that skill's directory.
@@ -73,12 +106,31 @@ The model is told that a skill is loaded only when the tool result is present. T
 disclosure: metadata first, full instructions on demand. When tool calling is off, automatic mode is
 unavailable and says so; manual selection still works because its body is injected directly.
 
+`SkillLimits.EffectiveSelectionLimit` caps stored conversation selections at
+`min(ChatSessionStore.MaxSelectedSkills, SkillLimits.Clamp(SkillMaxPerRequest))`. One turn's manual
+selections and `load_skill` results share a `SkillLoadBudget` sized to the per-request limit:
+
+- `load_skill` for an already loaded skill answers "already loaded" without repeating its body;
+- a load beyond the limit is refused before reading the body, naming the skills already loaded;
+- the catalog is capped by the remaining capacity after selected skills, uses the current user message to
+  rank skills by name/description terms, and draws a row whenever skills are omitted by the limit or size;
+- selected skills beyond the limit are skipped in stored order with a row saying how many were omitted.
+
+`SkillConflictDetector` compares metadata plus loaded body text across loaded skills with a small,
+documented set of opposite phrase pairs (mocking, interfaces/abstractions, whether tests are required).
+A detected contradiction is preserved rather than merged: a project/personal pair names the project skill
+as preferred, same-priority pairs are left to the request or the user, and the transcript row, prompt block
+and `load_skill` result all state the conflict. Complementary skills load together with no conflict note.
+
 ### Manual (both backends)
 
 Selected skills live on the conversation (`ChatSessionState.SelectedSkills`). They are chosen from the
 `/` list — where skills are the first rows, a ticked row deselects — and appear as chips above the
 composer with an `×`. Their full bodies are injected into the system prompt for every turn of that
-conversation. Selection is not a permission grant.
+conversation, bounded by the per-request limit. Selection is not a permission grant, and a selected skill
+is never loaded into a turn unless it is selected for that conversation or `load_skill` returns it for
+that turn; cached skills do not become active on their own. The `/skill` path enforces the same selection
+bound as the Skills menu.
 
 ### Slash command
 
@@ -101,14 +153,23 @@ LiteLLM, Claude commands on the Claude backend).
 
 - Skills are instructions, not code. Scripts in `scripts/` are never executed; they can only be read
   like any other resource. No tool is added to execute them.
-- Skill content is labeled untrusted in the system prompt, after the extension's own rules and before
-  repository instructions. It cannot grant permissions: every edit and command still goes through the
-  existing approval paths.
-- Resource reads are confined to the skill directory and bounded in size. Binary files are refused.
+- All skill content, descriptions and resources are treated as untrusted. The system prompt labels loaded
+  skill bodies untrusted and places them after the extension's own rules; project skills outrank personal
+  skills, which outrank default behavior. A skill cannot grant permissions: every edit and command still
+  goes through the existing approval paths.
+- Conflicting guidance is explicit and never silently merged. Same-priority contradictions are surfaced to
+  the model and user instead of picking one.
+- Resource reads are confined to the skill directory through canonical path validation, bounded in size
+  (512 KB / 60,000 characters) and refuse binary files, directories and links. Discovery and cached reads
+  skip/reject reparse points for skill folders and `SKILL.md`; resource enumeration skips links, caps depth
+  at 6 and lists at most 200 files per skill with a warning when clipped.
+- `load_skill` reports the scope label rather than the absolute folder path; absolute paths stay in
+  user-facing rows and the Dashboard.
 - Delete is confirmed and only accepts a direct skill directory under a configured root.
 - Import refuses to overwrite, refuses reparse points, and caps file count and total size.
 - Settings and conversations remain backward compatible: new fields default to the old behavior.
-  Existing `settings.json` and session files load unchanged.
+  Existing `settings.json` and session files load unchanged; a missing `SkillMaxPerRequest` (0) loads as 12,
+  and existing `SelectedSkills` lists are preserved and clamped at use time.
 
 ## Code layout
 
@@ -116,9 +177,11 @@ New Core files under `src/LiteLLM.Core/Skills/`:
 
 - `SkillInfo.cs` — model, scope, resources.
 - `SkillFrontmatter.cs` — parser and validation.
-- `SkillRegistry.cs` — discovery, precedence, conflicts, cache.
-- `SkillPrompt.cs` — catalog and loaded-instruction blocks.
-- `SkillTools.cs` — tool definitions and execution.
+- `SkillRegistry.cs` — discovery, precedence, shadowing conflicts and the bounded per-skill cache.
+- `SkillLimits.cs` — per-request limit clamping and the turn's `SkillLoadBudget` (duplicate/limit decisions).
+- `SkillConflicts.cs` — conservative conflict detector and explicit conflict summaries.
+- `SkillPrompt.cs` — catalog, relevance ranking, loaded-instruction blocks and Claude block.
+- `SkillTools.cs` — tool definitions and execution, budget/conflict handling.
 - `SkillSlashCommand.cs` — command grammar and suggestions.
 - `SkillStorage.cs` — create/save/delete/import with path guards.
 - `SkillGeneration.cs` — AI draft prompt and response extraction.

@@ -173,39 +173,92 @@ public sealed class SkillRegistrySnapshot
     }
 }
 
+/// <summary>What the in-process cache currently holds. Exposed for diagnostics and tests; the Dashboard never
+/// shows raw file contents.</summary>
+public sealed class SkillCacheStats
+{
+    public int CachedSkills { get; set; }
+    public int CachedResources { get; set; }
+    public long CachedResourceChars { get; set; }
+    /// <summary>How many times a <c>SKILL.md</c> file has actually been parsed by this registry. Unchanged
+    /// refreshes and cached body reads do not increase it.</summary>
+    public int SkillMdParses { get; set; }
+    /// <summary>How many times a resource file has actually been read from disk into the content cache.</summary>
+    public int ResourceReads { get; set; }
+}
+
 /// <summary>Discovers and validates skills. The registry knows nothing about a harness, a model or a tool: it
 /// answers which definitions exist and which one a name means, and the backend decides how to use them.
 ///
-/// The cache is keyed by a signature built from the candidate paths and each <c>SKILL.md</c>'s length and
-/// last-write time. That is enough to notice every add, remove, rename, edit and enable/disable, without reading
-/// a file whose header has not changed.</summary>
-public sealed class SkillRegistry
+/// One cache lives here and is extended rather than duplicated. A snapshot is rebuilt from per-skill entries
+/// keyed by scope plus canonical folder and <c>SKILL.md</c> path (never by name alone), so two projects with the
+/// same skill name never share instructions. Unchanged entries keep their parsed metadata, body, resource
+/// listing and loaded resource files; a changed skill invalidates only itself. Validation is metadata-based
+/// (length, last-write time, directory stamps) and does not depend on filesystem watcher notifications, which
+/// can be lost. All cache access is serialized through one lock so a read can never observe a half-invalidated
+/// entry, and both entries and resource contents are bounded LRU caches that are cleared on <see cref="Dispose"/>.</summary>
+public sealed class SkillRegistry : IDisposable
 {
     public const int MaxResourcesPerSkill = 200;
     public const int MaxResourceDepth = 6;
+    /// <summary>Upper bound for per-skill cached definitions. The snapshot itself may contain more discovered
+    /// definitions; this bound applies to the parsed metadata/body/resource-list cache.</summary>
+    public const int MaxCachedSkills = 256;
+    public const int MaxCachedResources = 256;
+    public const long MaxCachedResourceChars = 4L * 1024 * 1024;
 
     private readonly object _gate = new object();
     private SkillRegistrySnapshot _snapshot = SkillRegistrySnapshot.Empty;
     private string? _signature;
+    private readonly Dictionary<string, SkillCacheEntry> _entries = new Dictionary<string, SkillCacheEntry>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedResource> _resourceContents = new Dictionary<string, CachedResource>(StringComparer.OrdinalIgnoreCase);
+    private long _resourceChars;
+    private long _useCounter;
+    private int _skillMdParses;
+    private int _resourceReads;
+    private bool _disposed;
 
     public SkillRegistrySnapshot Snapshot { get { lock (_gate) return _snapshot; } }
+
+    public SkillCacheStats CacheStats
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return new SkillCacheStats
+                {
+                    CachedSkills = _entries.Count,
+                    CachedResources = _resourceContents.Count,
+                    CachedResourceChars = _resourceChars,
+                    SkillMdParses = _skillMdParses,
+                    ResourceReads = _resourceReads
+                };
+            }
+        }
+    }
 
     public SkillRegistrySnapshot Refresh(SkillDiscoveryOptions options, CancellationToken token = default)
     {
         options ??= new SkillDiscoveryOptions();
         lock (_gate)
         {
+            ThrowIfDisposed();
             token.ThrowIfCancellationRequested();
             var roots = SkillLocations.Roots(options);
             var disabled = DisabledSet(options.DisabledPaths);
             var signature = Signature(roots, disabled);
-            // A signature that could not be computed means the directory tree is not readable in a way that can
-            // be compared; scanning again is the honest answer, and an unchanged cache would hide a change.
+            // An unchanged signature still has to notice a resource file added, removed or edited inside an
+            // existing skill folder. Directory stamps detect additions/removals and file stamps detect edits,
+            // without re-parsing SKILL.md or re-enumerating resources unless something actually moved.
             if (signature != null && _signature != null && string.Equals(signature, _signature, StringComparison.Ordinal))
-                return _snapshot;
+            {
+                if (!AnyResourcesChanged(_snapshot, token)) return _snapshot;
+            }
 
             var all = new List<SkillInfo>();
             var problems = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var root in roots)
             {
                 token.ThrowIfCancellationRequested();
@@ -235,11 +288,19 @@ public sealed class SkillRegistry
                         problems.Add(root.Label + ": skipped '" + Path.GetFileName(directory) + "' because it is a link.");
                         continue;
                     }
-                    var info = Load(directory, root, disabled, token);
+                    var candidateSkillFile = Path.Combine(directory, "SKILL.md");
+                    if (File.Exists(candidateSkillFile) && IsReparsePoint(candidateSkillFile))
+                    {
+                        problems.Add(root.Label + ": skipped '" + Path.GetFileName(directory) + "' because SKILL.md is a link.");
+                        continue;
+                    }
+                    var info = Load(directory, root, disabled, token, seen);
                     if (info != null) all.Add(info);
                 }
             }
 
+            PruneUnseen(seen);
+            TrimEntries(null);
             var effective = Resolve(all, out var conflicts);
             var snapshot = new SkillRegistrySnapshot
             {
@@ -257,6 +318,27 @@ public sealed class SkillRegistry
 
     public Task<SkillRegistrySnapshot> RefreshAsync(SkillDiscoveryOptions options, CancellationToken token = default) =>
         Task.Run(() => Refresh(options, token), token);
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _snapshot = SkillRegistrySnapshot.Empty;
+            _signature = null;
+            _entries.Clear();
+            _resourceContents.Clear();
+            _resourceChars = 0;
+            _skillMdParses = 0;
+            _resourceReads = 0;
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(SkillRegistry));
+    }
 
     /// <summary>Full path with a trailing separator removed, used as the identity for enabled state and for
     /// comparing the same directory written two ways. Never throws: a malformed configured path is compared as
@@ -287,6 +369,8 @@ public sealed class SkillRegistry
         return false;
     }
 
+    // ------------------------------------------------------------------ cache internals
+
     private static HashSet<string> DisabledSet(IReadOnlyCollection<string>? paths)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -305,15 +389,26 @@ public sealed class SkillRegistry
             var text = new StringBuilder();
             foreach (var root in roots)
             {
-                text.Append("root|").Append(PathKey(root.Path)).Append('|').Append(root.Precedence).Append('\n');
+                text.Append("root|").Append(PathKey(root.Path)).Append('|').Append(root.Scope).Append('|')
+                    .Append(root.Precedence).Append('|').Append(root.Label).Append('\n');
                 if (!Directory.Exists(root.Path)) continue;
                 foreach (var directory in Directory.GetDirectories(root.Path).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
                 {
+                    var link = IsReparsePoint(directory);
+                    text.Append(PathKey(directory)).Append('|').Append(link ? "link" : "dir").Append('|');
+                    if (link)
+                    {
+                        text.Append('\n');
+                        continue;
+                    }
                     var skill = Path.Combine(directory, "SKILL.md");
-                    var info = new FileInfo(skill);
-                    text.Append(PathKey(directory)).Append('|');
-                    if (info.Exists) text.Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
-                    else text.Append("no-skill-md");
+                    if (File.Exists(skill) && IsReparsePoint(skill)) text.Append("linked-skill-md");
+                    else
+                    {
+                        var info = new FileInfo(skill);
+                        if (info.Exists) text.Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
+                        else text.Append("no-skill-md");
+                    }
                     text.Append('\n');
                 }
             }
@@ -328,121 +423,624 @@ public sealed class SkillRegistry
         }
     }
 
-    private static SkillInfo? Load(string directory, SkillRoot root, HashSet<string> disabled, CancellationToken token)
+    private static string IdentityKey(SkillScope scope, string directoryKey, string skillFileKey) =>
+        (scope == SkillScope.Project ? "project" : "personal") + "|" +
+        directoryKey.ToUpperInvariant() + "|" + skillFileKey.ToUpperInvariant();
+
+    private sealed class SkillCacheEntry
+    {
+        public string Key { get; set; } = "";
+        public SkillScope Scope { get; set; }
+        public string Directory { get; set; } = "";
+        public string SkillFilePath { get; set; } = "";
+        public string FolderName { get; set; } = "";
+        public bool Loaded { get; set; }
+        public string SkillStamp { get; set; } = "";
+        public long ContentLength { get; set; }
+        public DateTime LastWriteUtc { get; set; }
+        public SkillFrontmatter? Parsed { get; set; }
+        public string ReadError { get; set; } = "";
+        public string NameMismatchError { get; set; } = "";
+        public List<SkillResourceInfo> Resources { get; } = new List<SkillResourceInfo>();
+        public List<string> ResourceWarnings { get; } = new List<string>();
+        public bool HasResourceListing { get; set; }
+        public Dictionary<string, long> DirectoryStamps { get; } = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ResourceStamp> ResourceStamps { get; } = new Dictionary<string, ResourceStamp>(StringComparer.OrdinalIgnoreCase);
+        public long LastUse { get; set; }
+    }
+
+    private readonly struct ResourceStamp
+    {
+        public ResourceStamp(long length, long lastWriteTicks)
+        {
+            Length = length;
+            LastWriteTicks = lastWriteTicks;
+        }
+
+        public long Length { get; }
+        public long LastWriteTicks { get; }
+    }
+
+    private sealed class CachedResource
+    {
+        public string Content { get; set; } = "";
+        public long Length { get; set; }
+        public long LastWriteTicks { get; set; }
+        public long LastUse { get; set; }
+    }
+
+    private SkillCacheEntry CreateEntry(string key, SkillScope scope, string directory, string skillFile, string folder)
+    {
+        var entry = new SkillCacheEntry
+        {
+            Key = key,
+            Scope = scope,
+            Directory = directory,
+            SkillFilePath = skillFile,
+            FolderName = folder
+        };
+        _entries[key] = entry;
+        TrimEntries(key);
+        return entry;
+    }
+
+    private void Touch(SkillCacheEntry entry)
+    {
+        entry.LastUse = ++_useCounter;
+    }
+
+    private SkillInfo? Load(string directory, SkillRoot root, HashSet<string> disabled, CancellationToken token,
+        HashSet<string> seen)
     {
         token.ThrowIfCancellationRequested();
-        var skillPath = Path.Combine(directory, "SKILL.md");
-        var folder = Path.GetFileName(directory);
-        if (!File.Exists(skillPath)) return null;
+        var directoryKey = PathKey(directory);
+        if (directoryKey.Length == 0) return null;
+        var skillFilePath = PathKey(Path.Combine(directoryKey, "SKILL.md"));
+        if (skillFilePath.Length == 0 || !PathGuard.IsUnder(directoryKey, skillFilePath)) return null;
+        if (!File.Exists(skillFilePath) || IsReparsePoint(skillFilePath)) return null;
+
+        var folder = Path.GetFileName(directoryKey);
+        if (string.IsNullOrEmpty(folder)) return null;
+        var key = IdentityKey(root.Scope, directoryKey, skillFilePath);
+        seen.Add(key);
+        if (!_entries.TryGetValue(key, out var entry))
+            entry = CreateEntry(key, root.Scope, directoryKey, skillFilePath, folder);
+        Touch(entry);
+        EnsureEntry(entry, skillFilePath, token);
 
         var info = new SkillInfo
         {
             Name = folder,
             Scope = root.Scope,
             Source = root.Label,
-            Directory = PathKey(directory),
-            SkillFilePath = skillPath,
-            Enabled = !disabled.Contains(PathKey(directory))
+            Directory = directoryKey,
+            SkillFilePath = skillFilePath,
+            Enabled = !disabled.Contains(directoryKey),
+            CacheOwner = this,
+            CacheKey = key
         };
+        ApplyEntry(info, entry);
+        return info;
+    }
+
+    private void EnsureEntry(SkillCacheEntry entry, string skillFilePath, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (IsReparsePoint(entry.Directory))
+        {
+            MarkReadFailure(entry, "The skill folder is a link, so it was not read.");
+            return;
+        }
+        FileInfo file;
+        try { file = new FileInfo(skillFilePath); }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+        {
+            MarkReadFailure(entry, "SKILL.md could not be read: " + SafeMessage(ex));
+            return;
+        }
+
+        if (!file.Exists)
+        {
+            MarkReadFailure(entry, "SKILL.md no longer exists.");
+            return;
+        }
+        if (IsReparsePoint(skillFilePath))
+        {
+            MarkReadFailure(entry, "SKILL.md is a link, so it was not read.");
+            return;
+        }
+
+        var stamp = file.Length + "|" + file.LastWriteTimeUtc.Ticks;
+        if (entry.Loaded && string.Equals(entry.SkillStamp, stamp, StringComparison.Ordinal))
+        {
+            if (entry.HasResourceListing) ValidateResources(entry, token);
+            else if (entry.Parsed != null && entry.Parsed.IsValid && entry.NameMismatchError.Length == 0)
+                EnumerateResources(entry, token);
+            return;
+        }
+
+        entry.SkillStamp = stamp;
+        entry.ContentLength = file.Length;
+        entry.LastWriteUtc = file.LastWriteTimeUtc;
+        entry.Parsed = null;
+        entry.ReadError = "";
+        entry.NameMismatchError = "";
+        ClearResources(entry);
+        RemoveCachedResources(entry.Key);
+        if (file.Length > SkillFrontmatter.MaxFileBytes)
+        {
+            entry.ReadError = "SKILL.md is " + file.Length + " bytes; the limit is " + SkillFrontmatter.MaxFileBytes + ".";
+            entry.Loaded = true;
+            return;
+        }
 
         try
         {
-            var file = new FileInfo(skillPath);
-            info.ContentLength = file.Length;
-            info.LastWriteUtc = file.LastWriteTimeUtc;
-            if (file.Length > SkillFrontmatter.MaxFileBytes)
+            _skillMdParses++;
+            entry.Parsed = SkillFrontmatter.Parse(File.ReadAllText(skillFilePath));
+            if (entry.Parsed.IsValid &&
+                !string.Equals(entry.Parsed.Name.Trim(), entry.FolderName, StringComparison.Ordinal))
             {
-                info.Error = "SKILL.md is " + file.Length + " bytes; the limit is " + SkillFrontmatter.MaxFileBytes + ".";
-                return info;
+                entry.NameMismatchError = "The name '" + entry.Parsed.Name.Trim() + "' does not match the folder '" +
+                                          entry.FolderName + "'. Rename the folder or the name field so they agree.";
             }
-
-            var parsed = SkillFrontmatter.Parse(File.ReadAllText(skillPath));
-            info.Name = string.IsNullOrWhiteSpace(parsed.Name) ? folder : parsed.Name.Trim();
-            info.Description = parsed.Description;
-            info.License = parsed.License;
-            info.Compatibility = parsed.Compatibility;
-            info.AllowedTools = parsed.AllowedTools;
-            info.Metadata = parsed.Metadata;
-            if (!parsed.IsValid)
-            {
-                info.Error = parsed.Error;
-                return info;
-            }
-
-            // The folder name is the durable identity. A file whose name field disagrees would make the skill
-            // impossible to address by the name the user sees on the folder, so it is refused rather than
-            // guessed at.
-            if (!string.Equals(parsed.Name.Trim(), folder, StringComparison.Ordinal))
-            {
-                info.Error = "The name '" + parsed.Name.Trim() + "' does not match the folder '" + folder +
-                             "'. Rename the folder or the name field so they agree.";
-                return info;
-            }
-
-            info.Resources = EnumerateResources(info, token);
-            return info;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
         {
-            info.Error = "SKILL.md could not be read: " + SafeMessage(ex);
-            return info;
+            entry.Parsed = null;
+            entry.ReadError = "SKILL.md could not be read: " + SafeMessage(ex);
         }
+
+        entry.Loaded = true;
+        if (entry.Parsed != null && entry.Parsed.IsValid && entry.NameMismatchError.Length == 0)
+            EnumerateResources(entry, token);
     }
 
-    private static List<SkillResourceInfo> EnumerateResources(SkillInfo skill, CancellationToken token)
+    private void MarkReadFailure(SkillCacheEntry entry, string error)
     {
+        entry.Loaded = true;
+        entry.SkillStamp = "";
+        entry.Parsed = null;
+        entry.ReadError = error;
+        entry.NameMismatchError = "";
+        ClearResources(entry);
+        RemoveCachedResources(entry.Key);
+    }
+
+    private static void ClearResources(SkillCacheEntry entry)
+    {
+        entry.Resources.Clear();
+        entry.ResourceWarnings.Clear();
+        entry.DirectoryStamps.Clear();
+        entry.ResourceStamps.Clear();
+        entry.HasResourceListing = false;
+    }
+
+    private static void ApplyEntry(SkillInfo info, SkillCacheEntry entry)
+    {
+        info.ContentLength = entry.ContentLength;
+        info.LastWriteUtc = entry.LastWriteUtc;
+        if (entry.Parsed != null)
+        {
+            var parsed = entry.Parsed;
+            info.Name = string.IsNullOrWhiteSpace(parsed.Name) ? entry.FolderName : parsed.Name.Trim();
+            info.Description = parsed.Description ?? "";
+            info.License = parsed.License ?? "";
+            info.Compatibility = parsed.Compatibility ?? "";
+            info.AllowedTools = parsed.AllowedTools ?? "";
+            info.Metadata = new Dictionary<string, string>(parsed.Metadata, StringComparer.OrdinalIgnoreCase);
+        }
+        else info.Name = entry.FolderName;
+
+        if (entry.ReadError.Length > 0) { info.Error = entry.ReadError; return; }
+        if (entry.Parsed != null && !entry.Parsed.IsValid) { info.Error = entry.Parsed.Error; return; }
+        if (entry.NameMismatchError.Length > 0) { info.Error = entry.NameMismatchError; return; }
+
+        info.Error = null;
+        info.Resources = CloneResources(entry.Resources);
+        info.Warnings = new List<string>(entry.ResourceWarnings);
+    }
+
+    private static List<SkillResourceInfo> CloneResources(List<SkillResourceInfo> resources) =>
+        resources.Select(resource => new SkillResourceInfo
+        {
+            RelativePath = resource.RelativePath,
+            Kind = resource.Kind,
+            SizeBytes = resource.SizeBytes
+        }).ToList();
+
+    private static void SyncResources(SkillInfo skill, SkillCacheEntry entry)
+    {
+        skill.Resources = CloneResources(entry.Resources);
+        skill.Warnings = new List<string>(entry.ResourceWarnings);
+    }
+
+    /// <summary>Re-lists resources when anything in the skill folder changed. Directory last-write stamps catch
+    /// additions, removals and renames; per-file stamps catch edits that leave the directory stamp untouched.</summary>
+    private bool ValidateResources(SkillCacheEntry entry, CancellationToken token)
+    {
+        if (!entry.HasResourceListing) return false;
+        var changed = false;
+        foreach (var pair in entry.DirectoryStamps)
+        {
+            token.ThrowIfCancellationRequested();
+            var full = pair.Key.Length == 0
+                ? entry.Directory
+                : Path.Combine(entry.Directory, pair.Key.Replace('/', Path.DirectorySeparatorChar));
+            try
+            {
+                var directory = new DirectoryInfo(full);
+                if (!directory.Exists || directory.LastWriteTimeUtc.Ticks != pair.Value) { changed = true; break; }
+            }
+            catch (Exception) { changed = true; break; }
+        }
+        if (!changed)
+        {
+            foreach (var pair in entry.ResourceStamps)
+            {
+                token.ThrowIfCancellationRequested();
+                var full = Path.Combine(entry.Directory, pair.Key.Replace('/', Path.DirectorySeparatorChar));
+                try
+                {
+                    var file = new FileInfo(full);
+                    if (!file.Exists || file.Length != pair.Value.Length ||
+                        file.LastWriteTimeUtc.Ticks != pair.Value.LastWriteTicks)
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+                catch (Exception) { changed = true; break; }
+            }
+        }
+        if (changed) EnumerateResources(entry, token);
+        return changed;
+    }
+
+    private bool AnyResourcesChanged(SkillRegistrySnapshot snapshot, CancellationToken token)
+    {
+        foreach (var skill in snapshot.All)
+        {
+            token.ThrowIfCancellationRequested();
+            if (skill.CacheKey.Length == 0 || !_entries.TryGetValue(skill.CacheKey, out var entry)) return true;
+            // The entry itself is read under the same lock as Refresh, so a cancelled scan cannot leave it torn.
+            if (ValidateResources(entry, token)) return true;
+        }
+        return false;
+    }
+
+    private void EnumerateResources(SkillCacheEntry entry, CancellationToken token)
+    {
+        // Built off to the side and committed in one step: a cancelled or failed scan must not leave a partial
+        // resource listing stamped as if it were complete.
         var result = new List<SkillResourceInfo>();
+        var warnings = new List<string>();
+        var directoryStamps = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var resourceStamps = new Dictionary<string, ResourceStamp>(StringComparer.OrdinalIgnoreCase);
+        var stop = false;
         var pending = new Stack<KeyValuePair<string, int>>();
-        pending.Push(new KeyValuePair<string, int>(skill.Directory, 0));
-        while (pending.Count > 0)
+        pending.Push(new KeyValuePair<string, int>(entry.Directory, 0));
+        var pendingRelative = new Stack<string>();
+        pendingRelative.Push("");
+        while (pending.Count > 0 && !stop)
         {
             token.ThrowIfCancellationRequested();
             var current = pending.Pop();
+            var relativeDirectory = pendingRelative.Pop();
+            try
+            {
+                var directory = new DirectoryInfo(current.Key);
+                if (directory.Exists)
+                    directoryStamps[relativeDirectory] = directory.LastWriteTimeUtc.Ticks;
+            }
+            catch (Exception) { }
+
             List<string> entries;
             try { entries = Directory.GetFileSystemEntries(current.Key).ToList(); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
             {
-                skill.Warnings.Add("Some resources could not be listed: " + SafeMessage(ex));
+                warnings.Add("Some resources could not be listed: " + SafeMessage(ex));
                 continue;
             }
 
-            foreach (var entry in entries)
+            foreach (var path in entries)
             {
                 token.ThrowIfCancellationRequested();
-                if (IsReparsePoint(entry)) continue;
-                var name = Path.GetFileName(entry);
+                if (IsReparsePoint(path)) continue;
+                var name = Path.GetFileName(path);
                 if (string.Equals(name, "SKILL.md", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(PathKey(Path.GetDirectoryName(entry) ?? ""), skill.Directory, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(PathKey(Path.GetDirectoryName(path) ?? ""), entry.Directory, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                if (Directory.Exists(entry))
+                var relative = SkillLocations.DisplayPath(
+                    path.Substring(entry.Directory.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (Directory.Exists(path))
                 {
                     if (current.Value + 1 < MaxResourceDepth)
-                        pending.Push(new KeyValuePair<string, int>(entry, current.Value + 1));
-                    else skill.Warnings.Add("Resources nested deeper than " + MaxResourceDepth + " levels are not listed.");
+                    {
+                        pending.Push(new KeyValuePair<string, int>(path, current.Value + 1));
+                        pendingRelative.Push(relative);
+                    }
+                    else warnings.Add("Resources nested deeper than " + MaxResourceDepth + " levels are not listed.");
                     continue;
                 }
 
                 if (result.Count >= MaxResourcesPerSkill)
                 {
-                    skill.Warnings.Add("Only the first " + MaxResourcesPerSkill + " resource files are listed.");
-                    return result;
+                    warnings.Add("Only the first " + MaxResourcesPerSkill + " resource files are listed.");
+                    stop = true;
+                    break;
                 }
 
                 // Shown to the model and drawn in the Dashboard, so it uses the separator both read as "/". The
                 // read path accepts either; this only keeps the two from looking like different files.
-                var relative = SkillLocations.DisplayPath(
-                    entry.Substring(skill.Directory.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                 var kind = relative.Split('/', '\\')[0].ToLowerInvariant();
                 if (kind != "references" && kind != "scripts" && kind != "assets") kind = "file";
                 long size = 0;
-                try { size = new FileInfo(entry).Length; } catch (Exception) { }
+                long ticks = 0;
+                try
+                {
+                    var file = new FileInfo(path);
+                    if (file.Exists)
+                    {
+                        size = file.Length;
+                        ticks = file.LastWriteTimeUtc.Ticks;
+                    }
+                }
+                catch (Exception) { }
+                resourceStamps[relative] = new ResourceStamp(size, ticks);
                 result.Add(new SkillResourceInfo { RelativePath = relative, Kind = kind, SizeBytes = size });
             }
         }
         result.Sort((left, right) => string.Compare(left.RelativePath, right.RelativePath, StringComparison.OrdinalIgnoreCase));
-        return result;
+
+        entry.Resources.Clear();
+        entry.Resources.AddRange(result);
+        entry.ResourceWarnings.Clear();
+        entry.ResourceWarnings.AddRange(warnings);
+        entry.DirectoryStamps.Clear();
+        foreach (var pair in directoryStamps) entry.DirectoryStamps[pair.Key] = pair.Value;
+        entry.ResourceStamps.Clear();
+        foreach (var pair in resourceStamps) entry.ResourceStamps[pair.Key] = pair.Value;
+        entry.HasResourceListing = true;
+    }
+
+    private void PruneUnseen(HashSet<string> seen)
+    {
+        foreach (var key in _entries.Keys.ToList())
+        {
+            if (seen.Contains(key)) continue;
+            var entry = _entries[key];
+            // A personal definition stays cached when its root is temporarily unreadable, because it is reused
+            // across projects; a project entry that was not part of this scan belongs to another solution (or a
+            // deleted folder) and must not linger.
+            var exists = Directory.Exists(entry.Directory) && File.Exists(entry.SkillFilePath);
+            if (entry.Scope == SkillScope.Project || !exists) RemoveEntry(key);
+        }
+    }
+
+    private void RemoveEntry(string key)
+    {
+        _entries.Remove(key);
+        RemoveCachedResources(key);
+    }
+
+    private void RemoveCachedResources(string entryKey)
+    {
+        var prefix = entryKey + "|";
+        foreach (var resourceKey in _resourceContents.Keys.Where(value =>
+                     value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            if (_resourceContents.TryGetValue(resourceKey, out var resource))
+            {
+                _resourceChars -= resource.Content.Length;
+                _resourceContents.Remove(resourceKey);
+            }
+        }
+        if (_resourceChars < 0) _resourceChars = 0;
+    }
+
+    private void TrimEntries(string? keepKey)
+    {
+        while (_entries.Count > MaxCachedSkills)
+        {
+            SkillCacheEntry? oldest = null;
+            string? oldestKey = null;
+            foreach (var pair in _entries)
+            {
+                if (string.Equals(pair.Key, keepKey, StringComparison.OrdinalIgnoreCase)) continue;
+                if (oldest == null || pair.Value.LastUse < oldest.LastUse)
+                {
+                    oldest = pair.Value;
+                    oldestKey = pair.Key;
+                }
+            }
+            if (oldestKey == null) break;
+            RemoveEntry(oldestKey);
+        }
+    }
+
+    private void TrimResources(string? keepKey)
+    {
+        while (_resourceContents.Count > MaxCachedResources || _resourceChars > MaxCachedResourceChars)
+        {
+            KeyValuePair<string, CachedResource>? oldest = null;
+            foreach (var pair in _resourceContents)
+            {
+                if (string.Equals(pair.Key, keepKey, StringComparison.OrdinalIgnoreCase)) continue;
+                if (oldest == null || pair.Value.LastUse < oldest.Value.Value.LastUse) oldest = pair;
+            }
+            if (oldest == null) break;
+            _resourceChars -= oldest.Value.Value.Content.Length;
+            _resourceContents.Remove(oldest.Value.Key);
+        }
+        if (_resourceChars < 0) _resourceChars = 0;
+    }
+
+    private SkillCacheEntry? EnsureEntryForSkill(SkillInfo skill)
+    {
+        if (skill == null || !ReferenceEquals(skill.CacheOwner, this)) return null;
+        var directory = PathKey(skill.Directory);
+        var skillFile = PathKey(skill.SkillFilePath);
+        if (directory.Length == 0 || skillFile.Length == 0 || !PathGuard.IsUnder(directory, skillFile)) return null;
+        var folder = Path.GetFileName(directory);
+        if (string.IsNullOrEmpty(folder)) return null;
+        var key = IdentityKey(skill.Scope, directory, skillFile);
+        if (!_entries.TryGetValue(key, out var entry))
+            entry = CreateEntry(key, skill.Scope, directory, skillFile, folder);
+        Touch(entry);
+        EnsureEntry(entry, skillFile, CancellationToken.None);
+        return entry;
+    }
+
+    /// <summary>Returns true when the cache owns this read (successfully or with an error). False sends the
+    /// caller to the direct disk path used before the cache existed, which keeps manually built
+    /// <see cref="SkillInfo"/> instances and tests working unchanged.</summary>
+    internal bool TryReadCachedBody(SkillInfo skill, out string body, out bool truncated, out string error)
+    {
+        body = ""; truncated = false; error = "";
+        if (skill == null) return false;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var entry = EnsureEntryForSkill(skill);
+            if (entry == null) return false;
+            ValidateResources(entry, CancellationToken.None);
+            SyncResources(skill, entry);
+            if (entry.Parsed == null)
+            {
+                error = string.IsNullOrEmpty(entry.ReadError) ? "SKILL.md could not be read." : entry.ReadError;
+                return true;
+            }
+            if (!entry.Parsed.IsValid)
+            {
+                error = entry.Parsed.Error ?? "SKILL.md is invalid.";
+                return true;
+            }
+            if (!string.Equals(entry.Parsed.Name.Trim(), entry.FolderName, StringComparison.Ordinal))
+            {
+                error = "The name '" + entry.Parsed.Name.Trim() + "' does not match the folder '" + entry.FolderName + "'.";
+                return true;
+            }
+            // A snapshot can outlive an edit to its SKILL.md: the cache has just parsed the newer file, so bring the
+            // definition's metadata along instead of returning a new body beside an old description.
+            skill.Name = entry.Parsed.Name.Trim();
+            skill.Description = entry.Parsed.Description ?? "";
+            skill.License = entry.Parsed.License ?? "";
+            skill.Compatibility = entry.Parsed.Compatibility ?? "";
+            skill.AllowedTools = entry.Parsed.AllowedTools ?? "";
+            skill.Metadata = new Dictionary<string, string>(entry.Parsed.Metadata, StringComparer.OrdinalIgnoreCase);
+            skill.ContentLength = entry.ContentLength;
+            skill.LastWriteUtc = entry.LastWriteUtc;
+            skill.Error = null;
+            body = entry.Parsed.Body.Trim();
+            if (body.Length > SkillContent.MaxBodyChars)
+            {
+                body = body.Substring(0, SkillContent.MaxBodyChars) + "\n\n… [skill instructions truncated]";
+                truncated = true;
+            }
+            return true;
+        }
+    }
+
+    internal bool TryReadCachedResource(SkillInfo skill, string relativePath, out string content,
+        out string shownPath, out string error)
+    {
+        content = ""; shownPath = relativePath ?? ""; error = "";
+        if (skill == null) return false;
+        string full;
+        try { full = PathGuard.Resolve(skill.Directory, relativePath ?? ""); }
+        catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException ||
+                                   ex is NotSupportedException || ex is PathTooLongException ||
+                                   ex is System.Security.SecurityException)
+        {
+            error = "The path is outside the skill's directory, so it was not read.";
+            return true;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var entry = EnsureEntryForSkill(skill);
+            if (entry == null) return false;
+            if (!PathGuard.IsUnder(entry.Directory, full))
+            {
+                error = "The path is outside the skill's directory, so it was not read.";
+                return true;
+            }
+            try
+            {
+                if (Directory.Exists(full))
+                {
+                    error = "'" + shownPath + "' is a directory. Name a file inside it.";
+                    return true;
+                }
+                if (!File.Exists(full))
+                {
+                    error = "The file '" + shownPath + "' does not exist in this skill.";
+                    return true;
+                }
+                var info = new FileInfo(full);
+                if (info.Length > SkillContent.MaxResourceBytes)
+                {
+                    error = "The file is " + info.Length + " bytes; the limit is " + SkillContent.MaxResourceBytes + ".";
+                    return true;
+                }
+
+                var cacheKey = entry.Key + "|" + PathKey(full).ToUpperInvariant();
+                var length = info.Length;
+                var ticks = info.LastWriteTimeUtc.Ticks;
+                if (_resourceContents.TryGetValue(cacheKey, out var cached) &&
+                    cached.Length == length && cached.LastWriteTicks == ticks)
+                {
+                    cached.LastUse = ++_useCounter;
+                    Touch(entry);
+                    content = cached.Content;
+                    shownPath = SkillLocations.DisplayPath(
+                        full.Substring(entry.Directory.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    return true;
+                }
+
+                _resourceReads++;
+                var bytes = File.ReadAllBytes(full);
+                if (LooksBinary(bytes))
+                {
+                    error = "The file '" + shownPath + "' looks like a binary file, so it was not read.";
+                    return true;
+                }
+                content = Encoding.UTF8.GetString(bytes);
+                if (content.Length > SkillContent.MaxResourceChars)
+                    content = content.Substring(0, SkillContent.MaxResourceChars) + "\n… [file truncated]";
+                if (PathGuard.IsUnder(entry.Directory, full))
+                    shownPath = SkillLocations.DisplayPath(
+                        full.Substring(entry.Directory.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (_resourceContents.TryGetValue(cacheKey, out var existing)) _resourceChars -= existing.Content.Length;
+                _resourceContents[cacheKey] = new CachedResource
+                {
+                    Content = content,
+                    Length = length,
+                    LastWriteTicks = ticks,
+                    LastUse = ++_useCounter
+                };
+                _resourceChars += content.Length;
+                TrimResources(cacheKey);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+            {
+                error = "The file could not be read: " + SafeMessage(ex);
+                return true;
+            }
+        }
+    }
+
+    private static bool LooksBinary(byte[] bytes)
+    {
+        var limit = Math.Min(bytes.Length, 8192);
+        for (var index = 0; index < limit; index++)
+            if (bytes[index] == 0) return true;
+        return false;
     }
 
     /// <summary>Picks one winner per name and records every loser. The input is already in precedence order, and

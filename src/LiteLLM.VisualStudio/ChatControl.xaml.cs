@@ -658,7 +658,8 @@ public partial class ChatControl : UserControl, IAgentView
                     // CLI already knows is named, and one from another location is injected once.
                     var snapshot = await Services.PrepareSkillsAsync(workingDirectory, token).ConfigureAwait(true);
                     var rows = new List<SkillTurnRow>();
-                    var skillBlock = SkillPrompt.BuildClaudeBlock(snapshot, session.SelectedSkills, rows);
+                    var skillBlock = SkillPrompt.BuildClaudeBlock(snapshot, session.SelectedSkills, rows,
+                        settings.SkillMaxPerRequest);
                     foreach (var row in rows) AddToolNote("skill", row.Summary, row.Ok, null, row.Detail);
                     if (!string.IsNullOrEmpty(skillBlock)) prompt = skillBlock + "\n\n" + prompt;
                 }
@@ -769,11 +770,12 @@ public partial class ChatControl : UserControl, IAgentView
         if (!selected.Any(name => string.Equals(name, matches[0].Name, StringComparison.OrdinalIgnoreCase)))
         {
             // The same bound the Skills menu applies, so /skill cannot build a selection the turn will not send.
-            if (selected.Count >= ChatSessionStore.MaxSelectedSkills)
+            var selectionLimit = SkillLimits.EffectiveSelectionLimit(Services.Settings.SkillMaxPerRequest);
+            if (selected.Count >= selectionLimit)
             {
-                AddToolNote("skill", "Skill · a conversation can use at most " + ChatSessionStore.MaxSelectedSkills +
+                AddToolNote("skill", "Skill · a conversation can use at most " + selectionLimit +
                                      " skills; remove one with its chip first.", false);
-                StateText.Text = "At most " + ChatSessionStore.MaxSelectedSkills + " skills can be selected in one conversation.";
+                StateText.Text = "At most " + selectionLimit + " skills can be selected in one conversation.";
                 return null;
             }
             selected.Add(matches[0].Name);
@@ -2133,9 +2135,10 @@ public partial class ChatControl : UserControl, IAgentView
         }
         else
         {
-            if (selected.Count >= ChatSessionStore.MaxSelectedSkills)
+            var selectionLimit = SkillLimits.EffectiveSelectionLimit(Services.Settings.SkillMaxPerRequest);
+            if (selected.Count >= selectionLimit)
             {
-                StateText.Text = "A conversation can use at most " + ChatSessionStore.MaxSelectedSkills + " selected skills.";
+                StateText.Text = "A conversation can use at most " + selectionLimit + " selected skills.";
                 return;
             }
             selected.Add(name);

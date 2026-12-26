@@ -129,6 +129,10 @@ public sealed class UserSettings
     /// <summary>Let the model choose from the skill catalog. Off leaves manual selection and <c>/skill</c>
     /// working; the catalog is simply not sent.</summary>
     public bool SkillAutomatic { get; set; } = true;
+    /// <summary>Upper limit on skills listed in one turn's catalog and loaded into one request, counting both
+    /// manual selections and <c>load_skill</c> calls. Clamped by <see cref="SkillLimits.Clamp"/>; old settings
+    /// load with the default.</summary>
+    public int SkillMaxPerRequest { get; set; } = SkillLimits.DefaultMaxSkillsPerRequest;
     /// <summary>Empty means <see cref="SkillLocations.DefaultPersonalDirectory"/>.</summary>
     public string SkillsPersonalDirectory { get; set; } = "";
     /// <summary>Absolute, or relative to the open solution. Empty means <c>.agents/skills</c>.</summary>
