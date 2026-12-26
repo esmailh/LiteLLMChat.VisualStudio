@@ -232,6 +232,11 @@ public partial class ChatControl : UserControl, IAgentView
         _ = EnsureReferencesAsync();
         ReloadPermissionMode();
         RefreshAutoContextButton();
+        if (_generation == null)
+        {
+            try { await ShowWorkflowRecoveryAsync(); }
+            catch (Exception ex) { AddToolNote("workflow", "Workflow discovery failed · " + ex.GetType().Name, false); }
+        }
         await WatchEditorAsync(loadVersion);
         if (!IsLoaded || loadVersion != _loadVersion) return;
         if (Services.Models.Count == 0) await SafeRefreshAsync();
@@ -302,7 +307,11 @@ public partial class ChatControl : UserControl, IAgentView
         }
     }
     private void ModelsChanged(object sender, EventArgs e) => Dispatcher.Invoke(ReloadModels);
-    private void SessionsChanged(object sender, EventArgs e) => Dispatcher.Invoke(ReloadSessions);
+    private void SessionsChanged(object sender, EventArgs e) => Dispatcher.Invoke(() =>
+    {
+        ReloadSessions();
+        _ = RefreshWorkflowRecoveryAsync();
+    });
 
     /// <summary>One row when a background shell ends. It is drawn only for the conversation that started it: a fact
     /// about another chat's server belongs in that chat, and the model is told there by the request instead.
@@ -550,6 +559,7 @@ public partial class ChatControl : UserControl, IAgentView
         RefreshPlanSection();
         RefreshProjectChip();
         foreach (var turn in Services.ActiveSession.Turns) RefreshChanges(turn.Id);
+        _ = RefreshWorkflowRecoveryAsync();
     }
     private void SaveSession() => SaveSession(Services.ActiveSession, SelectedModelSelection());
     private void SaveSession(ChatSessionState session, string? selectedModelKey = null) { session.UpdatedUtc = DateTime.UtcNow; session.SelectedModelKey = string.IsNullOrEmpty(selectedModelKey) ? session.SelectedModelKey : selectedModelKey; if (session.HasMessages && session.Title == "New chat") { var first = session.Turns.SelectMany(t => t.Messages).FirstOrDefault(m => m.Role == "user"); if (first != null) session.Title = ChatStateLimits.OneLine(first.Content, 42); } Services.SaveSessions(); }
@@ -801,6 +811,11 @@ public partial class ChatControl : UserControl, IAgentView
         var editsBefore = EditTools.Revisions;
         if (string.Equals(Services.ActiveSession.ExecutionBackend, "claude", StringComparison.OrdinalIgnoreCase))
         {
+            if (input.StartsWith("/multi ", StringComparison.OrdinalIgnoreCase))
+            {
+                AddToolNote("workflow", "Multi-Agent · /multi is LiteLLM-only; Claude retains its native agent management.", false);
+                return;
+            }
             await SendClaudeAsync(input);
             // The CLI edits its own files; a declaration it added or removed makes the index stale for the next reply.
             if (EditTools.Revisions > editsBefore) { _symbolIndex = null; _ = EnsureReferencesAsync(); }
@@ -809,6 +824,9 @@ public partial class ChatControl : UserControl, IAgentView
         if (!(ModelBox.SelectedItem is ModelInfo)) return;
         if (!TrySelectedModel(out var model)) return;
         input = input.Trim();
+        var multiAgent = input.StartsWith("/multi ", StringComparison.OrdinalIgnoreCase);
+        if (multiAgent) input = input.Substring(7).Trim();
+        if (input.Length == 0) return;
         // "/compact" is this backend's own command: it folds the conversation now and sends nothing, so the chat
         // stays idle until the next message — which then opens with the checkpoint. The Claude backend's own
         // /compact is the CLI's, which is why this comes after that branch.
@@ -831,13 +849,31 @@ public partial class ChatControl : UserControl, IAgentView
         Services.ActiveSession.Turns.Add(_activeTurn); SaveSession();
 
         SetBusy(true); _generation = new CancellationTokenSource(); var token = _generation.Token; StartTicker();
+        string? delegatedFindings = null;
         try
         {
             // The round loop lives in AgentHarness now: with the tools and the verification steps inside it, a
             // turn is a piece of work rather than a view update, and this control is only what it reads and
             // draws through. What stays here is what belongs to the window — the composer, the token, the
             // outcome — and the harness draws through the IAgentView this control implements.
-            await new AgentHarness(this, Services, model, Services.ActiveSession).RunAsync(token).ConfigureAwait(true);
+            if (multiAgent)
+            {
+                var coordinator = new MultiAgentCoordinator(this, Services, model, await SolutionRootAsync(),
+                    Services.ActiveSession.Id.ToString(), token, Services.ActiveSession.ExtraRoots);
+                var controls = new StackPanel { Orientation = Orientation.Horizontal };
+                var pauseWorkflow = new Button { Content = "Pause scheduling" };
+                var resumeWorkflow = new Button { Content = "Resume" };
+                pauseWorkflow.Click += (_, __) => { if (coordinator.Scheduler?.Snapshot.State == LiteLLM.Core.Orchestration.WorkflowState.Running) coordinator.Scheduler.Pause(); };
+                resumeWorkflow.Click += (_, __) => { if (coordinator.Scheduler?.Snapshot.State == LiteLLM.Core.Orchestration.WorkflowState.Paused) coordinator.Scheduler.Resume(); };
+                controls.Children.Add(pauseWorkflow); controls.Children.Add(resumeWorkflow);
+                Messages.Children.Add(controls);
+                string findings;
+                try { findings = await coordinator.RunAsync(input); }
+                finally { pauseWorkflow.IsEnabled = false; resumeWorkflow.IsEnabled = false; }
+                // Only structured, bounded task results reach the parent; no child transcript or reasoning does.
+                delegatedFindings = findings;
+            }
+            await new AgentHarness(this, Services, model, Services.ActiveSession, delegatedFindings: delegatedFindings).RunAsync(token).ConfigureAwait(true);
         }
         catch (OperationCanceledException) { if (_activeTurn != null) { _activeTurn.Status = ChatTurnStatus.Cancelled; _activeTurn.CompletedUtc = DateTime.UtcNow; } SaveSession(); StateText.Text = "Stopped"; }
         catch (Exception ex)

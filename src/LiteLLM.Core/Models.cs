@@ -87,6 +87,10 @@ public sealed class UserSettings
     /// two servers offer the same id. Empty uses the model the chat is already talking to, which is what makes
     /// this work with no configuration at all.</summary>
     public string UtilityModelKey { get; set; } = "";
+    /// <summary>Opt-in workflows only; ordinary turns never pay for delegation.</summary>
+    public Dictionary<string, string> AgentModelKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<string>> AgentSkillNames { get; set; } = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+    public int MultiAgentConcurrency { get; set; } = 4;
     /// <summary>Whether the file open in the editor rides along with every message, the way Visual Studio Code keeps
     /// the active editor in the chat's context. On by default; the composer's Auto button turns it off.</summary>
     public bool AutoAttachActiveDocument { get; set; } = true;

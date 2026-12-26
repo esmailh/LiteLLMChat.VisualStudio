@@ -131,19 +131,15 @@ public static class SkillStorage
         if (parsed == null) { result.Error = "The skill could not be validated."; return result; }
 
         var path = Path.Combine(skill.Directory, "SKILL.md");
-        var temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            File.WriteAllText(temporary, content, Utf8);
-            if (File.Exists(path)) File.Replace(temporary, path, null);
-            else File.Move(temporary, path);
+            AtomicFile.WriteAllText(path, content, Utf8);
             result.Ok = true;
             result.Path = path;
             return result;
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
         {
-            TryDeleteFile(temporary);
             result.Error = "The skill could not be saved: " + ex.Message;
             return result;
         }

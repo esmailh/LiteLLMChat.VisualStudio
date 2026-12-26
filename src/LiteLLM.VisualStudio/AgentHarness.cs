@@ -59,6 +59,9 @@ internal sealed class AgentHarness
     /// mid-turn must not have this turn's checkpoint, or the anchor its estimate grows from, written into
     /// whichever conversation happens to be selected when a call returns.</summary>
     private readonly ChatSessionState _session;
+    private readonly AgentExecutionScope? _execution;
+    private readonly LiteLlmClient? _executionClient;
+    private readonly string? _delegatedFindings;
     /// <summary>The checkpoint this conversation opened with when the turn began, or null when none was written.
     /// Read once here rather than per round, for the same reason the session is captured: it is the state a turn
     /// started from, and the turn's own checkpoint supersedes it as soon as one is written.</summary>
@@ -67,12 +70,16 @@ internal sealed class AgentHarness
     /// transcript only grows, so every later round would repeat the same sentence.</summary>
     private bool _nothingToCompactNoted;
 
-    internal AgentHarness(IAgentView view, ExtensionServices services, ModelInfo model, ChatSessionState session)
+    internal AgentHarness(IAgentView view, ExtensionServices services, ModelInfo model, ChatSessionState session,
+        AgentExecutionScope? execution = null, LiteLlmClient? executionClient = null, string? delegatedFindings = null)
     {
         _view = view;
         _services = services;
         _model = model;
         _session = session;
+        _execution = execution;
+        _executionClient = executionClient;
+        _delegatedFindings = delegatedFindings;
         _checkpoint = session.LastCheckpoint;
     }
 
@@ -107,13 +114,17 @@ internal sealed class AgentHarness
         // on every request would be three file reads for text that cannot have changed underneath us. A null root
         // yields "", so a solution that is not open costs the request nothing.
         var solutionRoot = await _view.SolutionRootAsync();
+        if (_execution?.WritableWorkspace != null) solutionRoot = _execution.WritableWorkspace.Root;
         // The folders this turn may touch: the solution plus any project the user added to this conversation.
         // Read once, for the same reason the root is: which chat this turn belongs to cannot change underneath it
         // without the turn having already been started somewhere else.
-        _workspace = _services.WorkspaceFor(solutionRoot);
-        _shellOwner = _services.ActiveSession.Id.ToString();
+        _workspace = new Workspace(solutionRoot, _session.ExtraRoots);
+        if (_execution?.WritableWorkspace != null) _workspace = new Workspace(_execution.WritableWorkspace.Root);
+        _shellOwner = _session.Id.ToString();
         var workspaceNotes = _workspace.Describe();
         var repoInstructions = RepoInstructions.Load(solutionRoot);
+        if (_execution != null) repoInstructions += "\n" + _execution.Instructions;
+        if (_delegatedFindings != null) repoInstructions += "\n" + _delegatedFindings;
         // MCP is prepared before the first round: the servers' tools have to be in the request the model reads,
         // and a server that cannot be reached has to say so before the turn starts rather than after it stalls.
         // Only tool-calling turns connect anything — with the tools off the definitions would never be sent.
@@ -123,7 +134,7 @@ internal sealed class AgentHarness
         // It never connects anything: the answer is a sentence, not a retry.
         var inactiveMentions = McpDisabledMentions.Find(_services.Settings, solutionRoot, CurrentUserMessage());
         var explained = inactiveMentions.SelectMany(mention => mention.Tokens).ToList();
-        if (_services.Settings.EnableToolCalling && _services.Settings.EnableMcp)
+        if (_execution == null && _services.Settings.EnableToolCalling && _services.Settings.EnableMcp)
         {
             // An instruction that outlives the message it arrived in. The user should not have to say "use MCP"
             // again in every turn of a chat they have already said it about, and the sentence is the only place
@@ -192,8 +203,8 @@ internal sealed class AgentHarness
             {
                 _view.Phase = "Reading skills";
                 var snapshot = await _services.PrepareSkillsAsync(solutionRoot, token).ConfigureAwait(true);
-                _skillPlan = SkillPrompt.Build(snapshot, _services.ActiveSession.SelectedSkills,
-                    _services.Settings.SkillAutomatic, _services.Settings.EnableToolCalling);
+                _skillPlan = SkillPrompt.Build(snapshot, _execution == null ? _session.SelectedSkills : _execution.SkillNames,
+                    _execution == null && _services.Settings.SkillAutomatic, _services.Settings.EnableToolCalling);
                 foreach (var row in _skillPlan.Rows)
                     _view.AddToolNote("skill", row.Summary, row.Ok, null, row.Detail, null);
             }
@@ -253,7 +264,7 @@ internal sealed class AgentHarness
             var context = _services.Settings.EnableToolCalling
                 ? _view.ActiveTurn?.Context
                 : AgentPrompt.InlineFiles(_view.ActiveTurn?.Context, _view.ReadAttachedText);
-            var errors = BuildDiagnostics.ToStandingNote(await SolutionBuild.ReadErrorListAsync().ConfigureAwait(true));
+            var errors = _execution == null ? BuildDiagnostics.ToStandingNote(await SolutionBuild.ReadErrorListAsync().ConfigureAwait(true)) : "";
             // Shells that ended since the previous round, delivered the way the Error List is: in the request, not
             // in the transcript. A log read gives the output but never the fact that there will be no more of it, so
             // without this a model watching a server waits on a shell that died one round ago.
@@ -262,8 +273,9 @@ internal sealed class AgentHarness
             // Null offers the live snapshot; a message that narrowed the turn, or said nothing about MCP at all,
             // pins exactly what it may call instead.
             var mcpTools = _selection.PinnedDefinitions;
-            var tools = _services.ToolsFor(mcpTools, _skillPlan.OffersTools);
+            var tools = _services.ToolsFor(mcpTools, _skillPlan.OffersTools, _execution);
             var requestLimit = ModelRequestBudget.Limit(_model, _services.Settings);
+            if (_execution != null) requestLimit = Math.Min(requestLimit, _execution.MaxContextChars);
             var fixedRequest = AgentPrompt.Build(new List<ChatMessage>(), context, _view.Mode, _services.Settings.EnableToolCalling, _services.Settings.EnableFileEditing, _services.Settings.EnableTerminalTools, repoInstructions, errors, mcp.Instructions, _mcpHint, _skillPlan.Instructions, workspaceNotes, shellNotes);
             var historyLimit = ModelRequestBudget.HistoryAllowance(requestLimit, fixedRequest, tools);
             // A conversation is compacted before it is shortened, and only when the request has actually
@@ -299,7 +311,7 @@ internal sealed class AgentHarness
             // "too long" rejection has one more answer, below: fold and send the same round again. A chat that
             // ignores its earlier turns already sends only this turn, so there is nothing a checkpoint could stand
             // in for — its transcript is what the character bound and the provider's own ceiling still apply to.
-            if (!ignoreHistory && _services.Settings.AutoCompaction &&
+            if (_execution == null && !ignoreHistory && _services.Settings.AutoCompaction &&
                 (ContextCompaction.Due(estimatedTokens, ceiling) || overChars))
                 prompt = await CompactAsync(raw, _model, token, CompactionTrigger.Auto, 0).ConfigureAwait(true);
 
@@ -347,7 +359,7 @@ internal sealed class AgentHarness
                     // that works: the built-in tools stay, and the rounds already spent behind it stay with them. The
                     // prompt is rebuilt without the MCP block, because a server offered no MCP tool must not be told
                     // about one. A turn that gets here has lost nothing it had: it never had a sendable request.
-                    var plainTools = _services.ToolsFor(Array.Empty<ToolDefinition>(), _skillPlan.OffersTools);
+                    var plainTools = _services.ToolsFor(Array.Empty<ToolDefinition>(), _skillPlan.OffersTools, _execution);
                     var plainRequest = AgentPrompt.Build(history, context, _view.Mode, _services.Settings.EnableToolCalling, _services.Settings.EnableFileEditing, _services.Settings.EnableTerminalTools, repoInstructions, errors, null, null, _skillPlan.Instructions, workspaceNotes, shellNotes);
                     var plain = RequestFitting.Fit(plainRequest, plainTools, requestLimit);
                     // Only worth taking if the schemas are lighter than they were: with no MCP tool in the request
@@ -404,7 +416,7 @@ internal sealed class AgentHarness
                                     _view.Phase = assistant.Content.Length > 0 ? "Writing" : "Thinking";
                                     _view.SetContent(bubble, assistant);
                                 });
-                            }, token, sentMcpTools, _skillPlan.OffersTools).ConfigureAwait(true);
+                             }, token, sentMcpTools, _skillPlan.OffersTools, _execution, _executionClient).ConfigureAwait(true);
                         }
                         catch
                         {
@@ -421,13 +433,13 @@ internal sealed class AgentHarness
                         }
                     else
                     {
-                        var complete = await _services.CompleteAsync(_model, fit.Messages, token, sentMcpTools, _skillPlan.OffersTools).ConfigureAwait(true);
+                        var complete = await _services.CompleteAsync(_model, fit.Messages, token, sentMcpTools, _skillPlan.OffersTools, _execution, _executionClient).ConfigureAwait(true);
                         assistant.Content = complete.Content; assistant.Reasoning = complete.Reasoning; assistant.ToolCalls = complete.ToolCalls;
                         _view.SetContent(bubble, assistant);
                     }
                 }
                 catch (LiteLlmException ex) when (attempt <= ContextCompaction.ShrinkSteps.Length
-                                                  && !ignoreHistory && _services.Settings.AutoCompaction
+                                                  && _execution == null && !ignoreHistory && _services.Settings.AutoCompaction
                                                   && ContextOverflow.IsOverflow(ex))
                 {
                     // The bubble is reused rather than replaced: a rejected request produced no answer, and a second
@@ -443,18 +455,18 @@ internal sealed class AgentHarness
             }
             // Read after the call, not before: a streamed answer reports its usage on the last chunk, which has
             // not arrived when the first token does.
-            _usage.Add(_services.LastUsage);
+            _usage.Add(_executionClient == null ? _services.LastUsage : _executionClient.LastUsage);
             // The anchor the next round's estimate grows from: the provider's own prompt count for this call, and the
             // size of the request that produced it. A call that reported nothing leaves the previous anchor in place —
             // a missing usage line is not a measurement of zero, and the conversation is then estimated from size.
-            var promptUsage = _services.LastUsage;
+            var promptUsage = _executionClient == null ? _services.LastUsage : _executionClient.LastUsage;
             if (promptUsage != null && promptUsage.PromptTokens > 0)
             {
                 session.MeasuredPromptTokens = promptUsage.PromptTokens;
                 session.MeasuredPromptChars = sentChars;
                 session.MeasuredPromptModel = _model.Key;
             }
-            _view.LastExchange = _services.LastExchange; bubble.Exchange = _view.LastExchange;   // attach the raw JSON to the bubble that came from it
+            _view.LastExchange = _executionClient == null ? _services.LastExchange : _executionClient.LastExchange; bubble.Exchange = _view.LastExchange;
             // One assistant message per round, appended in order. Overwriting the turn's first assistant
             // instead would record every round's calls against a single message, leaving the stored turn
             // with results that answer nothing and calls that are never answered.
@@ -487,7 +499,7 @@ internal sealed class AgentHarness
             var calls = assistant.ToolCalls;
             for (var index = 0; index < calls.Count; )
             {
-                if (!ContextTools.IsDiskOnly(calls[index].Name))
+                if (_execution != null || !ContextTools.IsDiskOnly(calls[index].Name))
                 {
                     await RunToolAsync(calls[index], token).ConfigureAwait(true);
                     index++;
@@ -510,7 +522,7 @@ internal sealed class AgentHarness
             // something, until the Error List comes back empty: a fixed number of attempts used to end the turn
             // with the errors still listed, which is the failure this feature exists to prevent. The round
             // budget below is what bounds it, and that asks the user before it grows.
-            if (_services.Settings.VerifyBuildAfterEdits && _view.Mode == "agent" && _services.Settings.EnableFileEditing
+            if (_execution == null && _services.Settings.VerifyBuildAfterEdits && _view.Mode == "agent" && _services.Settings.EnableFileEditing
                 && EditTools.Revisions > revisionsAtRoundStart)
             {
                 _view.Phase = "Building the solution";
@@ -587,6 +599,8 @@ internal sealed class AgentHarness
         }
         // Skipped when the user chose to stop: `last` is then the tool request they declined to continue, so
         // its emptiness says nothing about the model running out of budget, and the stop note is already up.
+        if (_execution != null && (stopped || finish == "length"))
+            throw new InvalidOperationException("Delegated execution exhausted its round or output budget; no successful result was accepted.");
         if (!stopped && last != null && last.Content.Length == 0 && last.ToolCalls.Count == 0)
         {
             if (last.Reasoning.Length > 0)
@@ -619,6 +633,22 @@ internal sealed class AgentHarness
     private async Task RunToolAsync(ToolCall call, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (_execution != null && !_execution.TryUseTool(call.Name, out var executionRefusal))
+        {
+            Append(call, new ToolResult { Ok = false, Summary = call.Name + " · agent policy refused", Content = executionRefusal }, EditTools.Revisions);
+            return;
+        }
+        if (_execution != null && SkillTools.Handles(call.Name))
+        {
+            if (!ToolArguments.TryParse(call.Arguments, out var skillArguments, out _) ||
+                !ToolArguments.TryText(skillArguments, "name", out var skillName, out _) ||
+                !_execution.SkillNames.Contains(skillName, StringComparer.OrdinalIgnoreCase))
+            {
+                Append(call, new ToolResult { Ok = false, Summary = "Skill · not assigned to this agent",
+                    Content = "Only explicitly assigned skills may be loaded or read by a delegated agent." }, EditTools.Revisions);
+                return;
+            }
+        }
         var settings = _services.Settings;
         var refusal = ToolExecutionPolicy.Refusal(call.Name, settings.EnableToolCalling, settings.EnableFileEditing, settings.EnableTerminalTools);
         if (refusal != null)
@@ -651,6 +681,13 @@ internal sealed class AgentHarness
                 result = new ToolResult { Ok = true, Summary = "Plan · updated", Content = "Plan displayed and saved. Status is model-reported only; tool approvals and verification remain separate." };
             }
         }
+        else if (_execution?.WritableWorkspace != null && EditTools.Handles(call.Name))
+        {
+            result = !ToolArguments.TryParse(call.Arguments, out var editArguments, out var editError)
+                ? new ToolResult { Ok = false, Summary = "agent edit · invalid arguments", Content = editError }
+                : await EditTools.ExecuteDelegatedAsync(_execution.WritableWorkspace, _execution.AgentId,
+                    call.Name, editArguments, token).ConfigureAwait(true);
+        }
         else if (SkillTools.Handles(call.Name))
         {
             var skillResult = _skillPlan.OffersTools
@@ -666,6 +703,21 @@ internal sealed class AgentHarness
         }
         else
         {
+            if (_execution?.WritableWorkspace != null && call.Name == "read_file")
+            {
+                try
+                {
+                    if (!ToolArguments.TryParse(call.Arguments, out var readArguments, out var readError) ||
+                        !ToolArguments.TryText(readArguments, "path", out var readPath, out readError))
+                        throw new ArgumentException(readError);
+                    _execution.WritableWorkspace.ResolveFile(readPath);
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is System.IO.IOException)
+                {
+                    Append(call, new ToolResult { Ok = false, Summary = "agent read · refused", Content = ex.Message }, revisions);
+                    return;
+                }
+            }
             result = _services.Mcp.TryResolveTool(call.Name, out var mcpTool)
                 ? _selection.Allows(call.Name)
                     ? await RunMcpToolAsync(call, mcpTool, token).ConfigureAwait(true)

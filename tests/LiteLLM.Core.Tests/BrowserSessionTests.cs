@@ -496,7 +496,8 @@ public sealed class BrowserSessionTests
 
     private sealed class FakeConnection : ICdpConnection
     {
-        public List<(string Method, JObject? Parameters)> Calls { get; } = new List<(string, JObject?)>();
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(string Method, JObject? Parameters)> _calls = new System.Collections.Concurrent.ConcurrentQueue<(string, JObject?)>();
+        public List<(string Method, JObject? Parameters)> Calls => _calls.ToList();
         public JObject NavigateReply { get; set; } = new JObject();
         public JObject ClickReply { get; set; } = new JObject();
         public JObject ScriptReply { get; set; } = new JObject();
@@ -514,7 +515,7 @@ public sealed class BrowserSessionTests
 
         public Task<JObject> CallAsync(string method, JObject? parameters, CancellationToken token)
         {
-            Calls.Add((method, parameters));
+            _calls.Enqueue((method, parameters));
             if (method == "Page.navigate") return Task.FromResult(NavigateReply);
             if (method == "Runtime.enable" || method == "Page.enable" || method == "Runtime.addBinding" ||
                 method == "Page.addScriptToEvaluateOnNewDocument")

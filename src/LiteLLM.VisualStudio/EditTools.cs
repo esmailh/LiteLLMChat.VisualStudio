@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using System.Threading;
 using EnvDTE;
 using LiteLLM.Core;
 using Newtonsoft.Json.Linq;
@@ -60,6 +61,27 @@ internal sealed class EditProposal
 /// What the model gets back is a couple of lines describing the change, never the file.</summary>
 internal static class EditTools
 {
+    private sealed class DelegatedEdit
+    {
+        internal AgentWorkspaceBinding Workspace = null!;
+        internal Func<EditProposal, Task<bool>> Approve = null!;
+        internal CancellationToken Token;
+    }
+    private static readonly AsyncLocal<DelegatedEdit?> Delegated = new AsyncLocal<DelegatedEdit?>();
+
+    // Execution-local state avoids temporarily replacing the global approval delegate or sharing child undo.
+    internal static async Task<ToolResult> ExecuteDelegatedAsync(AgentWorkspaceBinding binding, string label,
+        string name, JObject args, CancellationToken token)
+    {
+        var previous = Delegated.Value;
+        var confirm = Confirm;
+        if (confirm == null) return Fail("Edit confirmation is unavailable.", "agent edit · denied");
+        Delegated.Value = new DelegatedEdit { Workspace = binding, Token = token,
+            Approve = proposal => confirm(new EditProposal { Label = label + " · " + proposal.Label,
+                Summary = "Isolated workspace: " + binding.Root + "\n" + proposal.Summary, Diff = proposal.Diff }) };
+        try { return await ExecuteAsync(null, new Workspace(binding.Root), name, args).ConfigureAwait(true); }
+        finally { Delegated.Value = previous; }
+    }
     internal static readonly IReadOnlyList<ToolDefinition> Definitions = new[]
     {
         Define("apply_patch",
@@ -156,9 +178,13 @@ internal static class EditTools
                 case "apply_patch": return await PatchAsync(dte, workspace, args).ConfigureAwait(true);
                 case "create_file": return await CreateAsync(dte, workspace, args).ConfigureAwait(true);
                 case "create_directory":
-                    var confirm = Confirm;
+                    Delegated.Value?.Token.ThrowIfCancellationRequested();
+                    if (Delegated.Value != null) Delegated.Value.Workspace.ResolveFile(Text(args, "dirPath"));
+                    var confirm = Delegated.Value?.Approve ?? Confirm;
                     if (confirm == null || !await confirm(new EditProposal { Label = "directory", Summary = "Create directory", Diff = args.ToString() }).ConfigureAwait(true))
                         return Fail("Directory creation was not approved.", "directory · not approved");
+                    Delegated.Value?.Token.ThrowIfCancellationRequested();
+                    if (Delegated.Value != null) Delegated.Value.Workspace.ResolveFile(Text(args, "dirPath"));
                     return CreateDirectory(workspace, args);
                 case "replace_string_in_file": return await ReplaceAsync(dte, workspace, args).ConfigureAwait(true);
                 case "multi_replace_string_in_file": return await MultiReplaceAsync(dte, workspace, args).ConfigureAwait(true);
@@ -247,6 +273,7 @@ internal static class EditTools
         if (path.Length == 0) path = Text(args, "path");
         if (path.Length == 0) return Fail("create_directory needs a dirPath.", "directory · no path");
         var full = workspace.Resolve(path);
+        if (Delegated.Value != null) full = Delegated.Value.Workspace.ResolveFile(path);
         var label = workspace.Relative(full);
         if (Directory.Exists(full)) return Result("The directory " + label + " already exists.", "directory " + label + " · already there");
         Directory.CreateDirectory(full);
@@ -383,7 +410,8 @@ internal static class EditTools
             plan.Summary = Diff.Summary(change.Removed.Count, change.Added.Count);
         }
 
-        var confirm = Confirm;
+        Delegated.Value?.Token.ThrowIfCancellationRequested();
+        var confirm = Delegated.Value?.Approve ?? Confirm;
         if (confirm == null) return false;
         var changed = plans.Where(p => !string.Equals(p.Before, p.After, StringComparison.Ordinal)).ToList();
         if (changed.Count == 0) return true;
@@ -404,10 +432,18 @@ internal static class EditTools
 
     private static ToolResult Commit(DTE? dte, List<Plan> plans)
     {
+        Delegated.Value?.Token.ThrowIfCancellationRequested();
         var changed = new List<Plan>();
         var lines = new List<string>();
         foreach (var plan in plans)
         {
+            if (Delegated.Value != null)
+            {
+                Delegated.Value.Workspace.ResolveFile(plan.Full);
+                if (!CheckpointGuard.CanRestore(plan.Existed, plan.Before, File.Exists(plan.Full),
+                    File.Exists(plan.Full) ? TextFile.Read(plan.Full).Text : ""))
+                    throw new EditFailure(plan.Label + " changed during approval; no delegated edit was applied.");
+            }
             if (string.Equals(plan.Before, plan.After, StringComparison.Ordinal))
             {
                 lines.Add(plan.Label + ": already as you asked, nothing to change.");
@@ -669,7 +705,7 @@ internal static class EditTools
     }
 
     private static int Count(string text) => LineText.Split(LineText.Normalize(text)).Count;
-    private static void Remember(AppliedEdit edit) { edit.Serial = ++_revisions; History.Add(edit); while (History.Count > MaxHistory) History.RemoveAt(0); }
+    private static void Remember(AppliedEdit edit) { if (Delegated.Value != null) return; edit.Serial = ++_revisions; History.Add(edit); while (History.Count > MaxHistory) History.RemoveAt(0); }
 
     // ---------------------------------------------------------------- small shared bits
 

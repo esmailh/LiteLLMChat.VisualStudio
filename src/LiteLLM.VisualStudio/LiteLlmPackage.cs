@@ -3,11 +3,17 @@ using System.ComponentModel.Design;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Linq;
+using System.IO;
+using LiteLLM.Core.Orchestration;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 
 namespace LiteLLM.VisualStudio;
 
 [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
+[ProvideAutoLoad(UIContextGuids80.NoSolution, PackageAutoLoadFlags.BackgroundLoad)]
+[ProvideAutoLoad(UIContextGuids80.SolutionExists, PackageAutoLoadFlags.BackgroundLoad)]
 [InstalledProductRegistration("LiteLLM Chat", "Native LiteLLM chat for Visual Studio", "1.0")]
 [ProvideMenuResource("Menus.ctmenu", 1)]
 [ProvideToolWindow(typeof(ChatToolWindow))]
@@ -18,6 +24,7 @@ public sealed class LiteLlmPackage : AsyncPackage
 {
     internal static LiteLlmPackage Instance { get; private set; } = null!;
     internal ExtensionServices Services { get; private set; } = null!;
+    internal WorkflowInventoryEntry[] WorkflowInventoryEntries { get; private set; } = Array.Empty<WorkflowInventoryEntry>();
     protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
     {
         Instance = this;
@@ -27,6 +34,15 @@ public sealed class LiteLlmPackage : AsyncPackage
         // Visual Studio shell services and DialogPage creation are UI-thread-affine.
         Services = new ExtensionServices(this);
         Services.ApplyOptions();
+        try
+        {
+            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteLLM.VisualStudio", "workflows");
+            WorkflowInventoryEntries = await Task.Run(() => WorkflowInventory.Discover(root).ToArray(), cancellationToken);
+            Services.Log("workflow_inventory count=" + WorkflowInventoryEntries.Length);
+        }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
+        { Services.Log("workflow_inventory failed type=" + ex.GetType().Name); }
+        await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
         if (await GetServiceAsync(typeof(IMenuCommandService)) is OleMenuCommandService commands)
         {
             Add(commands, 0x0100, async () => await ShowAsync(typeof(ChatToolWindow)));

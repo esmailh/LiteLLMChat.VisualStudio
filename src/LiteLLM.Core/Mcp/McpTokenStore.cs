@@ -157,13 +157,7 @@ public sealed class McpTokenStore
         }
 
         var document = new JObject { ["version"] = FormatVersion, ["tokens"] = tokens };
-        var directory = Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-
-        var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, document.ToString(Formatting.Indented), new UTF8Encoding(false));
-        if (File.Exists(_path)) File.Replace(temporary, _path, null);
-        else File.Move(temporary, _path);
+        AtomicFile.WriteAllText(_path, document.ToString(Formatting.Indented), new UTF8Encoding(false));
     }
 
     /// <summary>Newtonsoft turns an ISO-8601-looking string into a date token by default. The expiry is read back

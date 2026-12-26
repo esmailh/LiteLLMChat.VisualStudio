@@ -146,11 +146,7 @@ public sealed class UsageLedger
     public void Save()
     {
         Trim();
-        var directory = Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonConvert.SerializeObject(_document, Formatting.Indented, Settings), Encoding.UTF8);
-        if (File.Exists(_path)) File.Replace(temporary, _path, null); else File.Move(temporary, _path);
+        AtomicFile.WriteAllText(_path, JsonConvert.SerializeObject(_document, Formatting.Indented, Settings), Encoding.UTF8);
     }
 
     private void Trim()

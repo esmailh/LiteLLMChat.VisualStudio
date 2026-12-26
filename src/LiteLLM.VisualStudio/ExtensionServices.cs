@@ -231,7 +231,7 @@ internal sealed class ExtensionServices : IDisposable
     /// <param name="mcpTools">Null offers the live snapshot, which is what a turn that selected nothing gets. A
     /// non-null list — including an empty one — is offered instead, so a narrowed turn sends exactly the tools the
     /// user selected and nothing else. The built-in tools are never narrowed.</param>
-    internal IReadOnlyList<ToolDefinition> ToolsFor(IReadOnlyList<ToolDefinition>? mcpTools, bool skillTools = false)
+    internal IReadOnlyList<ToolDefinition> ToolsFor(IReadOnlyList<ToolDefinition>? mcpTools, bool skillTools = false, AgentExecutionScope? scope = null)
     {
         if (!Settings.EnableToolCalling) return Array.Empty<ToolDefinition>();
         IEnumerable<ToolDefinition> tools = ContextTools.Definitions;
@@ -246,21 +246,22 @@ internal sealed class ExtensionServices : IDisposable
         // registry: with skills off, or with no skill discovered, offering load_skill would describe a door with
         // nothing behind it.
         if (Settings.EnableSkills && skillTools) tools = tools.Concat(SkillTools.Definitions);
-        return tools.ToList();
+        var definitions = tools.ToList();
+        return scope == null ? definitions : scope.FilterTools(definitions);
     }
 
-    internal Task StreamAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, Func<StreamUpdate, Task> update, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false)
+    internal Task StreamAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, Func<StreamUpdate, Task> update, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false, AgentExecutionScope? scope = null, LiteLlmClient? client = null)
     {
-        var tools = ToolsFor(mcpTools, skillTools);
+        var tools = ToolsFor(mcpTools, skillTools, scope);
         RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
         var server = Settings.Servers.First(s => s.Id == model.ServerId); Log("Chat request started: " + model.Id + (model.VariantId.Length > 0 ? "#" + model.VariantId : "") + " on " + server.Name);
-        return _client.StreamAsync(server, model, messages, Settings, tools, update, token);
+        return (client ?? _client).StreamAsync(server, model, messages, Settings, tools, update, token);
     }
-    internal async Task<ChatMessage> CompleteAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false)
+    internal async Task<ChatMessage> CompleteAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false, AgentExecutionScope? scope = null, LiteLlmClient? client = null)
     {
-        var tools = ToolsFor(mcpTools, skillTools);
+        var tools = ToolsFor(mcpTools, skillTools, scope);
         RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
-        return await _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model, messages, Settings, tools, token);
+        return await (client ?? _client).CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model, messages, Settings, tools, token);
     }
 
     /// <summary>A call the extension makes on its own behalf rather than one the user asked for: the context

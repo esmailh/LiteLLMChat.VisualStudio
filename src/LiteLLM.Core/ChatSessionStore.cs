@@ -82,11 +82,7 @@ public sealed class ChatSessionStore
     public void Save(ChatSessionDocument document)
     {
         Normalize(document);
-        var directory = System.IO.Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonConvert.SerializeObject(document, Formatting.Indented, _settings), Encoding.UTF8);
-        if (File.Exists(_path)) File.Replace(temporary, _path, null); else File.Move(temporary, _path);
+        AtomicFile.WriteAllText(_path, JsonConvert.SerializeObject(document, Formatting.Indented, _settings), Encoding.UTF8);
     }
 
     private static ChatSessionDocument NewDocument()

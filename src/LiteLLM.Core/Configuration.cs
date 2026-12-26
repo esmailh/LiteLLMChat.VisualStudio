@@ -38,16 +38,12 @@ public sealed class SettingsStore
     }
     public void Save(UserSettings settings)
     {
-        var directory = System.IO.Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        var temporary = _path + ".tmp";
         // The server list is replaced with protected copies before serialization. Protecting in place would put the
         // DPAPI blobs into the live settings, and the next request would send them as the environment value. The
         // sensitive values never reach the file; the in-memory object stays plaintext.
         var document = JObject.FromObject(settings);
         document["McpServers"] = JToken.FromObject(
             (settings.McpServers ?? new List<McpServerConfiguration>()).Select(McpSecrets.ForStorage));
-        File.WriteAllText(temporary, document.ToString(Formatting.Indented), Encoding.UTF8);
-        if (File.Exists(_path)) File.Replace(temporary, _path, null); else File.Move(temporary, _path);
+        AtomicFile.WriteAllText(_path, document.ToString(Formatting.Indented), Encoding.UTF8);
     }
 }

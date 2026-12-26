@@ -137,11 +137,7 @@ public sealed class BrowserCredentialStore
                     }))
             };
 
-            var directory = System.IO.Path.GetDirectoryName(_path);
-            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            var temporary = _path + ".tmp";
-            File.WriteAllText(temporary, document.ToString(Formatting.Indented), new UTF8Encoding(false));
-            if (File.Exists(_path)) File.Replace(temporary, _path, null); else File.Move(temporary, _path);
+            AtomicFile.WriteAllText(_path, document.ToString(Formatting.Indented), new UTF8Encoding(false));
             return true;
         }
     }

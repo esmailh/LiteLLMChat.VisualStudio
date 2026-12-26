@@ -99,6 +99,15 @@ Version **1.8.2** packages the inline Changes/Plan sections and green running in
 
 Patch 1.8.1 marshals streaming progress/Activity updates onto the UI dispatcher to fix cross-thread WPF access. It also removes Refresh Models, Test Connection and Clear Chat from the Tools menu; Dashboard and in-chat controls remain available. Install the stable-name `LiteLLM.VisualStudio.vsix` and verify version **1.8.1** in Manage Extensions. The workspace features below were introduced in 1.8.0.
 
+### Opt-in multi-agent investigation (development)
+
+On LiteLLM, `/multi <objective>` runs a bounded DAG of isolated read-only agents before returning structured
+findings to the ordinary parent agent. Labeled task rows, pause/resume scheduling and the existing Stop control
+show what is running. Ordinary messages remain single-agent. This is a **partial foundation**, not a complete
+production orchestration release: parallel implementation worktrees, independent post-edit review gates and
+restart recovery UI are not implemented. Claude keeps its own native agent management. See
+[MULTI-AGENT-DESIGN.md](MULTI-AGENT-DESIGN.md) for security boundaries, settings, tests and limitations.
+
 ### Agent workspace additions
 
 **Agent-owned plans (1.8.3):** LiteLLM receives a built-in `update_plan` tool that replaces the active turn's structured plan. The same collapsible Plan panel shows pending, in-progress and completed steps, the revision explanation and the owning turn's status. Plans persist with the turn; model-reported completion is not user approval or build/test success. The manual plan remains separate below it. Models must actually call the tool; prose alone is not parsed. Claude's structured `TodoWrite` inputs are observed when emitted by the CLI; other task/event formats are not synthesized or enabled automatically. Existing permissions remain unchanged.
