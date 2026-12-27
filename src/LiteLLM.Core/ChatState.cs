@@ -175,35 +175,17 @@ public static class ChatStateLimits
 {
     public const int MaxSessions = 20;
     public const int MaxTurnsPerSession = 50;
-    /// <summary>Room for a long tool-calling turn: one assistant plus its results per round, for the default budget and the first continuation.</summary>
-    public const int MaxMessagesPerTurn = 160;
+    /// <summary>Room for a long tool-calling turn: the loop has no default tool-round cap now, so the stored bound
+    /// is a runaway guard rather than a step budget. When a turn does exceed it the leading user request and the
+    /// newest complete exchange are kept instead of slicing the head blindly.</summary>
+    public const int MaxMessagesPerTurn = 1000;
     public const int MaxMessageChars = 60000;
     public const int MaxToolResultChars = 12000;
     public const int MaxContextPreviewChars = 4000;
 
-    /// <summary>Characters one request's transcript may carry, the system prompt and the attachments aside.
-    /// Long turns are not shortened by dropping messages — see <see cref="ContextBudget"/> for what gives way
-    /// instead — so this bounds the request without ever making it invalid.</summary>
-    public const int MaxPromptChars = 300000;
-
     /// <summary>Rounds at the end of a transcript whose tool results are never shortened, whatever the budget
     /// says: those are the ones the model is working on right now.</summary>
     public const int KeepRecentToolRounds = 2;
-
-    /// <summary>Tool-calling rounds allowed before the user is asked whether to keep going.</summary>
-    public const int DefaultToolRounds = 25;
-    /// <summary>Hard ceiling on tool-calling rounds, however often the user chooses to continue.</summary>
-    public const int MaxToolRoundsCeiling = 200;
-
-    /// <summary>Keeps a hand-edited settings.json from disabling the loop outright or running it unbounded.</summary>
-    public static int ClampToolRounds(int value) => Math.Min(Math.Max(1, value), MaxToolRoundsCeiling);
-
-    /// <summary>Copilot Chat's growth step when the user continues: <c>min(round(limit * 3 / 2), 200)</c>.
-    /// Half rounds away from zero, as JavaScript's <c>Math.round</c> does, rather than to even.</summary>
-    public static int ExtendToolRounds(int limit) => Math.Min((int)Math.Round(ClampToolRounds(limit) * 1.5, MidpointRounding.AwayFromZero), MaxToolRoundsCeiling);
-
-    /// <summary>True once the budget can no longer grow, so the caller stops instead of asking to continue forever.</summary>
-    public static bool AtToolRoundsCeiling(int limit) => limit >= MaxToolRoundsCeiling;
 
     /// <summary>Drops whatever an OpenAI-compatible server would reject on the next request. A tool result
     /// must answer a call the assistant announced, and an announced call must be answered — otherwise the

@@ -104,24 +104,36 @@ public sealed class ChatSessionStore
     public static void Delete(ChatSessionDocument document, Guid id)
     {
         document.Sessions.RemoveAll(s => s.Id == id);
-        Normalize(document);
+        NormalizeDocument(document);
     }
 
     /// <summary>Clears every conversation for the current solution and leaves the same fresh empty chat deleting
-    /// the last one leaves. Like a single delete, the placeholder is Normalize's decision so the two cannot drift.</summary>
+    /// the last one leaves. Like a single delete, the placeholder is NormalizeDocument's decision so the two cannot
+    /// drift; the remaining conversations are normalized on the snapshot written to disk rather than here, because
+    /// deleting a chat must not walk and copy every other conversation on the UI thread.</summary>
     public static void DeleteAll(ChatSessionDocument document)
     {
         if (document == null) throw new ArgumentNullException(nameof(document));
         document.Sessions = new List<ChatSessionState>();
         document.ActiveSessionId = Guid.Empty;
-        Normalize(document);
+        NormalizeDocument(document);
     }
 
     private static void Normalize(ChatSessionDocument document, bool recoverInterrupted = false)
     {
+        NormalizeDocument(document);
+        foreach (var session in document.Sessions) NormalizeSession(session, recoverInterrupted);
+    }
+
+    /// <summary>The cheap document-level half of normalization: version, ordering, the session cap, the active
+    /// pointer and the placeholder conversation. It is separated from <see cref="NormalizeSession"/> because the
+    /// live document needs only this after an edit (the status list stays in the order the window shows), while
+    /// the per-session clipping and message copies belong to the snapshot written on the background thread.</summary>
+    public static void NormalizeDocument(ChatSessionDocument document)
+    {
+        if (document == null) throw new ArgumentNullException(nameof(document));
         if (document.Version <= 0) document.Version = 1;
         document.Sessions ??= new List<ChatSessionState>();
-        foreach (var session in document.Sessions) NormalizeSession(session, recoverInterrupted);
         document.Sessions = document.Sessions
             .Where(s => s != null)
             .OrderByDescending(s => s.UpdatedUtc)
@@ -133,6 +145,94 @@ public sealed class ChatSessionStore
         }
         if (!document.Sessions.Any(s => s.Id == document.ActiveSessionId)) document.ActiveSessionId = document.Sessions[0].Id;
     }
+
+    /// <summary>A copy of the document that can be normalized and serialized on another thread without touching
+    /// the live conversation objects. Lists are new; the elements that <see cref="NormalizeSession"/> mutates in
+    /// place have their own copy, while messages are shared by reference because stored messages are never mutated
+    /// after they are added (normalization copies them before clipping). The live document keeps its own state,
+    /// so a long turn can no longer be head-sliced underneath the running window by a save.</summary>
+    public static ChatSessionDocument Snapshot(ChatSessionDocument document)
+    {
+        if (document == null) throw new ArgumentNullException(nameof(document));
+        var copy = new ChatSessionDocument
+        {
+            Version = document.Version,
+            ActiveSessionId = document.ActiveSessionId
+        };
+        if (document.Sessions == null) return copy;
+        foreach (var session in document.Sessions)
+            if (session != null) copy.Sessions.Add(SnapshotSession(session));
+        return copy;
+    }
+
+    private static ChatSessionState SnapshotSession(ChatSessionState session) => new ChatSessionState
+    {
+        Version = session.Version,
+        Id = session.Id,
+        Title = session.Title,
+        CreatedUtc = session.CreatedUtc,
+        UpdatedUtc = session.UpdatedUtc,
+        SelectedModelKey = session.SelectedModelKey,
+        IgnoreHistory = session.IgnoreHistory,
+        ExecutionBackend = session.ExecutionBackend,
+        ClaudeSessionId = session.ClaudeSessionId,
+        SelectedSkills = new List<string>(session.SelectedSkills ?? new List<string>()),
+        ExtraRoots = new List<string>(session.ExtraRoots ?? new List<string>()),
+        McpEveryTurn = session.McpEveryTurn,
+        MeasuredPromptTokens = session.MeasuredPromptTokens,
+        MeasuredPromptChars = session.MeasuredPromptChars,
+        MeasuredPromptModel = session.MeasuredPromptModel,
+        Turns = (session.Turns ?? new List<ChatTurnState>()).Where(t => t != null).Select(SnapshotTurn).ToList(),
+        Plan = (session.Plan ?? new List<PlanStep>()).Where(step => step != null)
+            .Select(step => new PlanStep { Instruction = step.Instruction, TurnId = step.TurnId, Accepted = step.Accepted })
+            .ToList()
+    };
+
+    private static ChatTurnState SnapshotTurn(ChatTurnState turn) => new ChatTurnState
+    {
+        Id = turn.Id,
+        StartedUtc = turn.StartedUtc,
+        CompletedUtc = turn.CompletedUtc,
+        Attempt = turn.Attempt,
+        ModelKey = turn.ModelKey,
+        Status = turn.Status,
+        Error = turn.Error,
+        Context = new List<ChatContextItem>(turn.Context ?? new List<ChatContextItem>()),
+        Messages = new List<ChatMessage>(turn.Messages ?? new List<ChatMessage>()),
+        Build = turn.Build == null ? null : new BuildReport
+        {
+            Errors = turn.Build.Errors,
+            Warnings = turn.Build.Warnings,
+            Summary = turn.Build.Summary,
+            Detail = turn.Build.Detail
+        },
+        Tests = turn.Tests == null ? null : new BuildReport
+        {
+            Errors = turn.Tests.Errors,
+            Warnings = turn.Tests.Warnings,
+            Summary = turn.Tests.Summary,
+            Detail = turn.Tests.Detail
+        },
+        Summaries = new List<CompactionReport>(turn.Summaries ?? new List<CompactionReport>()),
+        Compaction = turn.Compaction == null ? null : new CompactionCheckpoint
+        {
+            Covered = turn.Compaction.Covered,
+            Text = turn.Compaction.Text,
+            UpdatedUtc = turn.Compaction.UpdatedUtc
+        },
+        Usage = turn.Usage == null ? null : new TokenUsage
+        {
+            PromptTokens = turn.Usage.PromptTokens,
+            CompletionTokens = turn.Usage.CompletionTokens,
+            TotalTokens = turn.Usage.TotalTokens
+        },
+        AgentPlan = turn.AgentPlan == null ? null : new AgentPlan
+        {
+            Explanation = turn.AgentPlan.Explanation,
+            Steps = (turn.AgentPlan.Steps ?? new List<AgentPlanStep>())
+                .Select(step => new AgentPlanStep { Step = step.Step, Status = step.Status }).ToList()
+        }
+    };
 
     /// <summary>Bounds one conversation — the same rules a whole stored document goes through, because a session
     /// that arrives from somewhere else (an import file) is exactly as untrusted as one read from disk and
@@ -194,9 +294,28 @@ public sealed class ChatSessionStore
         {
             turn.Messages ??= new List<ChatMessage>();
             turn.Context ??= new List<ChatContextItem>();
-            var skip = Math.Max(0, turn.Messages.Count - ChatStateLimits.MaxMessagesPerTurn);
-            if (skip > 0) sliced = true;
-            turn.Messages = ChatStateLimits.Sanitize(turn.Messages.Skip(skip).Select(ChatStateLimits.CopyMessage));
+            var source = turn.Messages;
+            if (source.Count > ChatStateLimits.MaxMessagesPerTurn)
+            {
+                sliced = true;
+                // Keep the newest messages and the user request this turn is answering. A blind head-slice of a
+                // long turn can cut the only user message away, leaving a stored conversation that opens on tool
+                // results and loses the question it belonged to. The sanitizer afterwards removes a call or
+                // result whose partner is no longer in the tail.
+                var headIndex = source.FindIndex(m => m != null && m.Role == "user");
+                var skip = source.Count - ChatStateLimits.MaxMessagesPerTurn;
+                var keepHead = headIndex >= 0 && headIndex < skip;
+                if (keepHead) skip++;
+                var kept = new List<ChatMessage>(keepHead ? 1 + source.Count - skip : source.Count - skip);
+                if (keepHead) kept.Add(ChatStateLimits.CopyMessage(source[headIndex]));
+                for (var i = skip; i < source.Count; i++)
+                    if (source[i] != null) kept.Add(ChatStateLimits.CopyMessage(source[i]));
+                turn.Messages = ChatStateLimits.Sanitize(kept);
+            }
+            else
+            {
+                turn.Messages = ChatStateLimits.Sanitize(source.Select(ChatStateLimits.CopyMessage));
+            }
             turn.Context = turn.Context.Take(12).Select(c => new ChatContextItem
             {
                 Kind = ChatStateLimits.Clip(c.Kind, 80),

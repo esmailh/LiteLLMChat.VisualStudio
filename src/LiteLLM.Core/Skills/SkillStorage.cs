@@ -308,33 +308,7 @@ public static class SkillStorage
             var copied = CopyTree(sourcePath, temporary, result);
             if (!copied) { TryDeleteDirectory(temporary); return result; }
 
-            // The copy is what will be used; validate it rather than trusting the source we read a moment ago.
-            var copiedHeader = SkillFrontmatter.Parse(File.ReadAllText(Path.Combine(temporary, "SKILL.md")));
-            if (!copiedHeader.IsValid)
-            {
-                result.Error = "The copied skill is not valid: " + copiedHeader.Error;
-                TryDeleteDirectory(temporary);
-                return result;
-            }
-
-            var existed = Directory.Exists(destination);
-            if (existed) Directory.Move(destination, backup);
-            try { Directory.Move(temporary, destination); }
-            catch (Exception)
-            {
-                // Put the original back before reporting: a replace that failed must not also lose what it replaced.
-                if (existed && Directory.Exists(backup))
-                {
-                    try { if (!Directory.Exists(destination)) Directory.Move(backup, destination); }
-                    catch (Exception) { }
-                }
-                throw;
-            }
-            if (existed) TryDeleteDirectory(backup);
-
-            result.Ok = true;
-            result.Path = destination;
-            if (Directory.Exists(backup)) result.Warning = "The previous copy is still at " + SkillLocations.DisplayPath(backup) + ".";
+            InstallImport(temporary, backup, destination, result);
             return result;
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
@@ -343,6 +317,129 @@ public static class SkillStorage
             result.Error = "The skill could not be imported: " + ex.Message;
             return result;
         }
+    }
+
+    /// <summary>Imports one skill definition file into a skill folder named by its frontmatter. Only that file
+    /// is copied: a folder that also carries references or scripts is imported through <see cref="Import"/>.
+    /// The same validation, no-overwrite and atomic replace rules apply as for a folder.</summary>
+    public static SkillStorageResult ImportFile(SkillDiscoveryOptions options, SkillScope scope, string sourceFile,
+        bool overwrite = false)
+    {
+        var result = new SkillStorageResult();
+        if (string.IsNullOrWhiteSpace(sourceFile) || !File.Exists(sourceFile))
+        {
+            result.Error = "The skill file does not exist.";
+            return result;
+        }
+        if (IsReparsePoint(sourceFile))
+        {
+            result.Error = "The skill file is a link. Links are not followed.";
+            return result;
+        }
+
+        string sourcePath;
+        try { sourcePath = Path.GetFullPath(sourceFile); }
+        catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+        {
+            result.Error = "The skill file path is not valid: " + ex.Message;
+            return result;
+        }
+
+        SkillFrontmatter parsed;
+        long length;
+        try
+        {
+            var info = new FileInfo(sourcePath);
+            length = info.Length;
+            if (length > SkillFrontmatter.MaxFileBytes)
+            {
+                result.Error = "The skill file is larger than " + SkillFrontmatter.MaxFileBytes + " bytes.";
+                return result;
+            }
+            parsed = SkillFrontmatter.Parse(File.ReadAllText(sourcePath));
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+        {
+            result.Error = "The skill file could not be read: " + ex.Message;
+            return result;
+        }
+
+        if (!parsed.IsValid) { result.Error = "The skill file is not valid: " + parsed.Error; return result; }
+        var name = parsed.Name.Trim();
+        var nameError = SkillFrontmatter.ValidateName(name);
+        if (nameError != null) { result.Error = nameError; return result; }
+
+        var root = DestinationDirectory(options, scope, out var rootError);
+        if (root.Length == 0) { result.Error = rootError; return result; }
+        var destination = Path.Combine(root, name);
+        var destinationSkill = Path.Combine(destination, "SKILL.md");
+        if (string.Equals(SkillRegistry.PathKey(sourcePath), SkillRegistry.PathKey(destinationSkill), StringComparison.OrdinalIgnoreCase))
+        {
+            result.Error = "The file is already the destination for this skill. Nothing was copied.";
+            return result;
+        }
+        if (Directory.Exists(destination) || File.Exists(destination))
+        {
+            if (!overwrite)
+            {
+                result.Error = "A skill named '" + name + "' already exists at " + SkillLocations.DisplayPath(destination) +
+                               ". Nothing was changed. Confirm Replace to overwrite it.";
+                return result;
+            }
+        }
+
+        var token = Guid.NewGuid().ToString("N");
+        var temporary = Path.Combine(root, "." + name + ".import-" + token);
+        var backup = Path.Combine(root, "." + name + ".backup-" + token);
+        try
+        {
+            Directory.CreateDirectory(root);
+            Directory.CreateDirectory(temporary);
+            File.Copy(sourcePath, Path.Combine(temporary, "SKILL.md"), false);
+            result.FilesCopied = 1;
+            result.BytesCopied = length;
+            InstallImport(temporary, backup, destination, result);
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+        {
+            TryDeleteDirectory(temporary);
+            result.Error = "The skill file could not be imported: " + ex.Message;
+            return result;
+        }
+    }
+
+    /// <summary>Validates the staged copy before it becomes a skill and swaps it into place; an existing folder
+    /// moves aside first and is put back if the move fails, so a replacement never leaves neither copy.</summary>
+    private static void InstallImport(string temporary, string backup, string destination, SkillStorageResult result)
+    {
+        // The copy is what will be used; validate it rather than trusting the source we read a moment ago.
+        var copiedHeader = SkillFrontmatter.Parse(File.ReadAllText(Path.Combine(temporary, "SKILL.md")));
+        if (!copiedHeader.IsValid)
+        {
+            result.Error = "The copied skill is not valid: " + copiedHeader.Error;
+            TryDeleteDirectory(temporary);
+            return;
+        }
+
+        var existed = Directory.Exists(destination);
+        if (existed) Directory.Move(destination, backup);
+        try { Directory.Move(temporary, destination); }
+        catch (Exception)
+        {
+            // Put the original back before reporting: a replace that failed must not also lose what it replaced.
+            if (existed && Directory.Exists(backup))
+            {
+                try { if (!Directory.Exists(destination)) Directory.Move(backup, destination); }
+                catch (Exception) { }
+            }
+            throw;
+        }
+        if (existed) TryDeleteDirectory(backup);
+
+        result.Ok = true;
+        result.Path = destination;
+        if (Directory.Exists(backup)) result.Warning = "The previous copy is still at " + SkillLocations.DisplayPath(backup) + ".";
     }
 
     private static bool CopyTree(string source, string destination, SkillStorageResult result)

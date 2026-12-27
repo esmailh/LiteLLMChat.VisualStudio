@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Xunit;
 
 namespace LiteLLM.Core.Tests;
@@ -115,6 +117,82 @@ public sealed class ChatSessionStoreTests
             // stays; the index is dropped so the next turn folds the conversation again from its beginning.
             Assert.Equal(0, loaded.Compaction!.Covered);
             Assert.Contains("## Objective", loaded.Compaction.Text, StringComparison.Ordinal);
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public void SnapshotIsIndependentAndSavingItDoesNotMutateTheLiveDocument()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "litellm-session-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var session = ChatSessionStore.NewSession();
+            var turn = new ChatTurnState { Status = ChatTurnStatus.Complete };
+            turn.Messages.Add(new ChatMessage { Role = "user", Content = "question" });
+            for (var i = 0; i < ChatStateLimits.MaxMessagesPerTurn; i++)
+                turn.Messages.Add(new ChatMessage { Role = i % 2 == 0 ? "assistant" : "user", Content = i == ChatStateLimits.MaxMessagesPerTurn - 1 ? "last" : "m" + i });
+            session.Turns.Add(turn);
+            var document = new ChatSessionDocument { ActiveSessionId = session.Id, Sessions = new List<ChatSessionState> { session } };
+
+            var snapshot = ChatSessionStore.Snapshot(document);
+            Assert.NotSame(document, snapshot);
+            Assert.NotSame(session, snapshot.Sessions[0]);
+            Assert.NotSame(turn, snapshot.Sessions[0].Turns[0]);
+            Assert.NotSame(turn.Messages, snapshot.Sessions[0].Turns[0].Messages);
+            Assert.Equal(turn.Messages.Count, snapshot.Sessions[0].Turns[0].Messages.Count);
+
+            var store = new ChatSessionStore(path);
+            store.Save(snapshot);
+
+            // The live turn is the one the running chat is still drawing and sending; a save must never head-slice it.
+            Assert.Equal(ChatStateLimits.MaxMessagesPerTurn + 1, turn.Messages.Count);
+            Assert.Equal(ChatStateLimits.MaxMessagesPerTurn + 1, session.Turns[0].Messages.Count);
+            Assert.Same(document, document);
+            Assert.Same(session, document.Sessions[0]);
+            Assert.Same(turn, session.Turns[0]);
+
+            var loaded = Assert.Single(Assert.Single(store.Load().Sessions).Turns).Messages;
+            Assert.Equal(ChatStateLimits.MaxMessagesPerTurn, loaded.Count);
+            Assert.Equal("question", loaded[0].Content);
+            Assert.Equal("last", loaded[loaded.Count - 1].Content);
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public void HeadSlicingKeepsTheUserQuestionAndOnlyCompleteToolExchanges()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "litellm-session-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var session = ChatSessionStore.NewSession();
+            var turn = new ChatTurnState { Status = ChatTurnStatus.Complete };
+            turn.Messages.Add(new ChatMessage { Role = "user", Content = "question" });
+            var rounds = ChatStateLimits.MaxMessagesPerTurn / 2 + 20;
+            for (var i = 0; i < rounds; i++)
+            {
+                turn.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    ToolCalls = new List<ToolCall> { new ToolCall { Id = "call" + i, Name = "read_file", Arguments = "{}" } }
+                });
+                turn.Messages.Add(new ChatMessage { Role = "tool", ToolCallId = "call" + i, ToolName = "read_file", Content = "r" + i });
+            }
+            session.Turns.Add(turn);
+            var document = new ChatSessionDocument { ActiveSessionId = session.Id, Sessions = new List<ChatSessionState> { session } };
+
+            var store = new ChatSessionStore(path);
+            store.Save(ChatSessionStore.Snapshot(document));
+            var messages = Assert.Single(Assert.Single(store.Load().Sessions).Turns).Messages;
+
+            Assert.True(messages.Count <= ChatStateLimits.MaxMessagesPerTurn);
+            Assert.Equal("user", messages[0].Role);
+            Assert.Equal("question", messages[0].Content);
+            var announced = messages.Where(m => m.Role == "assistant").SelectMany(m => m.ToolCalls).Select(c => c.Id).ToList();
+            var answered = messages.Where(m => m.Role == "tool").Select(m => m.ToolCallId).ToList();
+            Assert.All(messages.Where(m => m.Role == "tool"), m => Assert.Contains(m.ToolCallId, announced));
+            Assert.All(announced, id => Assert.Contains(id, answered));
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }

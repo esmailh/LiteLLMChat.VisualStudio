@@ -26,6 +26,7 @@ public sealed class LiteLlmPackage : AsyncPackage
         // ExtensionServices reads the DialogPage through AsyncPackage.GetDialogPage.
         // Visual Studio shell services and DialogPage creation are UI-thread-affine.
         Services = new ExtensionServices(this);
+        await Services.LoadSessionsAsync(cancellationToken);
         Services.ApplyOptions();
         if (await GetServiceAsync(typeof(IMenuCommandService)) is OleMenuCommandService commands)
         {

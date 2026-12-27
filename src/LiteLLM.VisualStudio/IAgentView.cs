@@ -11,8 +11,8 @@ namespace LiteLLM.VisualStudio;
 /// The loop used to live inside <see cref="ChatControl"/> and call its private methods directly, which meant the
 /// one thing that decides how a turn behaves could only be read through the control that draws it. This is the
 /// whole of the surface it actually uses, written down once: reading and appending the transcript, drawing an
-/// assistant bubble and a tool row, asking the user to continue, and the handful of pieces of window state the
-/// status line reads. Nothing here is for the harness's convenience — a member that no longer has a caller goes.
+/// assistant bubble and a tool row, and the handful of pieces of window state the status line reads. Nothing here
+/// is for the harness's convenience — a member that no longer has a caller goes.
 ///
 /// It stays in this project because the tools it runs need DTE and the editor, which put them beyond the test
 /// assembly's reach; the pure parts of the turn already live in Core.</summary>
@@ -43,6 +43,9 @@ internal interface IAgentView
 
     Bubble AddAssistantBubble(string status);
     void SetContent(Bubble bubble, ChatMessage message);
+    /// <summary>A partial reply while the stream is still arriving. The window may coalesce this and
+    /// draw a cheap plain-text preview; <see cref="FinishStatus"/> is what commits the full markdown render.</summary>
+    void SetStreamingContent(Bubble bubble, ChatMessage message);
     void FinishStatus(Bubble bubble);
     void AddToolNote(string name, string summary, bool ok, HttpExchange? exchange, string? detail, AppliedEdit? edit);
 
@@ -54,8 +57,6 @@ internal interface IAgentView
     /// <summary>One row for the edits the turn applied, offering to put all of them back. Live-only: the row
     /// holds the edits themselves, and those are this session's memory rather than the conversation's.</summary>
     void AddUndoAllNote(IReadOnlyList<AppliedEdit> edits);
-
-    Task<bool> AskToContinueAsync(int limit, int raised, CancellationToken token);
 
     /// <summary>Marshals a render to the UI thread. The streaming callback runs wherever the HTTP client calls
     /// it, and the bubble it updates is a WPF element.</summary>

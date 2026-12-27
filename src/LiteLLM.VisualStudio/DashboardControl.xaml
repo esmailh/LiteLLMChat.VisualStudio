@@ -3,31 +3,65 @@
              xmlns:local="clr-namespace:LiteLLM.VisualStudio">
  <UserControl.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/LiteLLM.VisualStudio;component/ThemeResources.xaml"/></ResourceDictionary.MergedDictionaries></ResourceDictionary></UserControl.Resources>
  <!-- Pages rather than one long one: providers, MCP servers and skills are configured at different times, and a
-      provider list that kept scrolling under the other controls made all of them harder to read. The Connections page
-      is the page that was here before; the tab strip is the only thing added around it. -->
+      provider list that kept scrolling under the other controls made all of them harder to read. -->
  <Grid Background="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowBackgroundBrushKey}}">
-  <TabControl x:Name="Pages">
-   <TabItem Header="Connections">
-    <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="2*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="3*"/></Grid.RowDefinitions>
-     <Border Grid.Row="0" Background="{DynamicResource {x:Static ui:EnvironmentColors.EnvironmentBackgroundBrushKey}}" BorderBrush="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowBorderBrushKey}}" BorderThickness="0,0,0,1" Padding="16,10"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel x:Name="HeaderText" Margin="0,0,12,0"><TextBlock Text="AI providers" Style="{StaticResource PageTitle}"/><TextBlock Text="Manage AI providers and available models" Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
-      <StackPanel x:Name="HeaderActions" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center"><Button Content="Refresh models" Click="Refresh_Click"/><Button Content="＋  Add server" Style="{StaticResource PrimaryButton}" Click="Add_Click"/></StackPanel>
-     </Grid></Border>
-     <!-- The rows are the shell's own list rows: the ListBoxItem carries the padding, the hover band and the selection
-          band, so the template only has to lay the content out. -->
-     <ListBox x:Name="Servers" Grid.Row="1" Margin="16,10,16,8" SelectionChanged="Servers_SelectionChanged"><ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel VerticalAlignment="Center"><TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Provider}" Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding BaseUrl}" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/></StackPanel><CheckBox Grid.Column="1" Content="Enabled" Margin="10,0,0,0" VerticalAlignment="Center" IsChecked="{Binding Enabled}"/></Grid></DataTemplate></ListBox.ItemTemplate></ListBox>
-     <StackPanel x:Name="ServerActions" Grid.Row="2" Margin="16,0,16,6" Orientation="Horizontal" HorizontalAlignment="Right"><Button Content="Edit" Click="Edit_Click"/><Button Content="Test connection" Click="Test_Click"/><Button Content="Remove" Style="{StaticResource DangerButton}" Click="Remove_Click"/></StackPanel>
-     <Grid Grid.Row="3" Margin="16,6,16,8"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel x:Name="ModelsHeaderText" Margin="0,0,12,0"><TextBlock Text="Models" Style="{StaticResource SectionTitle}"/><TextBlock Text="Choose which models appear in Chat" Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/><TextBlock x:Name="UsageSummary" Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
-      <Grid x:Name="ModelFilters" Grid.Column="1" VerticalAlignment="Bottom"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><ComboBox x:Name="ServerFilter" Grid.Column="0" Width="190" Margin="0,0,8,0" ToolTip="Filter models by server" SelectionChanged="Filter_Changed"/><TextBox x:Name="Search" Grid.Column="1" Width="240" ToolTip="Search models" TextChanged="Filter_Changed"/></Grid>
+  <TabControl x:Name="Pages" Margin="18,12,18,0">
+   <TabItem>
+    <TabItem.Header><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock Text="Connections" Margin="7,0,0,0" VerticalAlignment="Center"/></StackPanel></TabItem.Header>
+    <Grid Margin="0,12,0,0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="2*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="3*"/></Grid.RowDefinitions>
+     <Border Grid.Row="0" Style="{StaticResource DashboardHero}" Margin="0,0,0,12">
+      <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <StackPanel x:Name="HeaderText" Orientation="Horizontal" Margin="0,0,12,0">
+        <Border Style="{StaticResource DashboardIconTile}" VerticalAlignment="Center"><TextBlock Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="16" Foreground="{DynamicResource {x:Static ui:EnvironmentColors.ToolWindowTextBrushKey}}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center"><TextBlock Text="AI providers" Style="{StaticResource PageTitle}" FontSize="17"/><TextBlock Text="Manage connections, test endpoints and choose which models appear in Chat" Style="{StaticResource Caption}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
+       </StackPanel>
+       <StackPanel x:Name="HeaderActions" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+        <Button Style="{StaticResource DashboardToolButton}" Click="Refresh_Click" ToolTip="Refresh the models offered by the enabled providers"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center"/><TextBlock Text="Refresh models" VerticalAlignment="Center"/></StackPanel></Button>
+        <Button Style="{StaticResource DashboardPrimaryButton}" Click="Add_Click"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="11" Margin="0,0,6,0" VerticalAlignment="Center"/><TextBlock Text="Add server" VerticalAlignment="Center"/></StackPanel></Button>
+       </StackPanel>
+      </Grid>
+     </Border>
+     <Border Grid.Row="1" Style="{StaticResource DashboardCard}" Margin="0,0,0,8" Padding="8,8,8,4">
+      <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+       <Grid Margin="6,2,6,8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel><TextBlock Text="Providers" Style="{StaticResource SectionTitle}"/><TextBlock Text="Enable a provider to offer its models to Chat. Select one to edit, test or remove it." Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
+        <Border Grid.Column="1" Style="{StaticResource Tag}" VerticalAlignment="Center"><TextBlock x:Name="ServersSummary" Style="{StaticResource Caption}" FontSize="11"/></Border>
+       </Grid>
+       <!-- Rows are the shell's own list rows with rounded dashboard containers: the padding, hover band,
+            selection band and theme foreground come from the shell tokens. -->
+       <ListBox x:Name="Servers" Grid.Row="1" SelectionChanged="Servers_SelectionChanged" ItemContainerStyle="{StaticResource DashboardListItem}"><ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <CheckBox IsChecked="{Binding Enabled}" Margin="0,0,10,0" VerticalAlignment="Center" ToolTip="Enable this provider for Chat and model discovery"/>
+        <StackPanel Grid.Column="1" VerticalAlignment="Center"><TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><StackPanel Orientation="Horizontal" Margin="0,3,0,0"><Border Style="{StaticResource Tag}" Padding="7,2"><TextBlock Text="{Binding Provider}" Style="{StaticResource Caption}" FontSize="11" TextTrimming="CharacterEllipsis"/></Border><TextBlock Text="{Binding BaseUrl}" Style="{StaticResource Caption}" Margin="8,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding BaseUrl}"/></StackPanel></StackPanel>
+       </Grid></DataTemplate></ListBox.ItemTemplate></ListBox>
+      </Grid>
+     </Border>
+     <StackPanel x:Name="ServerActions" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,12">
+      <Button x:Name="EditServerButton" Content="Edit" Click="Edit_Click" ToolTip="Edit the selected provider connection"/>
+      <Button x:Name="TestServerButton" Content="Test connection" Click="Test_Click" ToolTip="Test the selected provider and discover its models"/>
+      <Button x:Name="RemoveServerButton" Content="Remove" Style="{StaticResource DangerButton}" Click="Remove_Click" ToolTip="Remove the selected provider connection"/>
+     </StackPanel>
+     <Grid Grid.Row="3" Margin="2,0,2,8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel x:Name="ModelsHeaderText" Margin="0,0,12,0"><TextBlock Text="Models" Style="{StaticResource SectionTitle}"/><TextBlock Text="Choose which models appear in Chat. Usage comes from the server's own counts." Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/><TextBlock x:Name="UsageSummary" Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
+      <Grid x:Name="ModelFilters" Grid.Column="1" VerticalAlignment="Bottom"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><ComboBox x:Name="ServerFilter" Grid.Column="0" Width="190" Margin="0,0,8,0" ToolTip="Filter models by server" SelectionChanged="Filter_Changed"/><TextBox x:Name="Search" Grid.Column="1" Width="240" Style="{StaticResource DashboardSearch}" ToolTip="Search models by name or label" TextChanged="Filter_Changed"/>
+       <TextBlock Grid.Column="1" Text="Search models…" IsHitTestVisible="False" Margin="32,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource {x:Static ui:CommonDocumentColors.SupportTextBrushKey}}" FontSize="11"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=Search}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
+      </Grid>
      </Grid>
-     <ListBox x:Name="Models" Grid.Row="4" Margin="16,0,16,14"><ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><CheckBox IsChecked="{Binding Enabled}" Checked="ModelEnabled_Changed" Unchecked="ModelEnabled_Changed"/><TextBlock Grid.Column="1" Text="{Binding Name}" ToolTip="{Binding Variants}" Margin="10,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Column="2" Text="{Binding Usage}" Style="{StaticResource Caption}" Margin="10,0,0,0" VerticalAlignment="Center" ToolTip="{Binding UsageDetail}"/><Border Grid.Column="3" Style="{StaticResource Tag}" MaxWidth="170" VerticalAlignment="Center" Margin="10,0,0,0"><TextBlock Text="{Binding Server}" FontSize="11" Foreground="{DynamicResource {x:Static ui:CommonDocumentColors.SupportTextBrushKey}}" TextTrimming="CharacterEllipsis"/></Border></Grid></DataTemplate></ListBox.ItemTemplate></ListBox>
+     <Border Grid.Row="4" Style="{StaticResource DashboardCard}" Margin="0,0,0,14" Padding="8,8,8,4">
+      <ListBox x:Name="Models" ItemContainerStyle="{StaticResource DashboardListItem}"><ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <CheckBox IsChecked="{Binding Enabled}" Checked="ModelEnabled_Changed" Unchecked="ModelEnabled_Changed" ToolTip="Show this model in Chat"/>
+       <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" ToolTip="{Binding Variants}" Margin="11,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+       <TextBlock Grid.Column="2" Text="{Binding Usage}" Style="{StaticResource Caption}" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="{Binding UsageDetail}"/>
+       <Border Grid.Column="3" Style="{StaticResource Tag}" MaxWidth="170" VerticalAlignment="Center" Margin="10,0,0,0"><TextBlock Text="{Binding Server}" FontSize="11" Foreground="{DynamicResource {x:Static ui:CommonDocumentColors.SupportTextBrushKey}}" TextTrimming="CharacterEllipsis"/></Border>
+      </Grid></DataTemplate></ListBox.ItemTemplate></ListBox>
+     </Border>
     </Grid>
    </TabItem>
-   <TabItem Header="MCP">
+   <TabItem>
+    <TabItem.Header><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE71B;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock Text="MCP" Margin="7,0,0,0" VerticalAlignment="Center"/></StackPanel></TabItem.Header>
     <local:McpDashboardControl x:Name="McpPanel"/>
    </TabItem>
-   <TabItem Header="Skills">
+   <TabItem>
+    <TabItem.Header><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8F1;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock Text="Skills" Margin="7,0,0,0" VerticalAlignment="Center"/></StackPanel></TabItem.Header>
     <local:SkillsDashboardControl x:Name="SkillsPanel"/>
    </TabItem>
   </TabControl>

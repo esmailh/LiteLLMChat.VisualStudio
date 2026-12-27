@@ -8,7 +8,8 @@ using LiteLLM.Core;
 namespace LiteLLM.VisualStudio;
 
 /// <summary>One LiteLLM turn: the round loop that streams a reply, runs the tool calls it announces, verifies the
-/// build (and, when asked, the tests), and either asks to continue or stops.
+/// build (and, when asked, the tests), and stops when the model answers without a tool call. An optional configured
+/// tool-round limit asks the model to wrap up without tools instead of stopping with a Continue/Stop card.
 ///
 /// It lives here rather than in the chat window so that the loop and the thing that draws it are separable, and
 /// behind <see cref="IAgentView"/> so that this file names only what it actually asks of the window. It is still
@@ -33,6 +34,11 @@ internal sealed class AgentHarness
     /// <summary>When the status line last took an MCP progress update, in ticks. Written from the session's
     /// receive loop, so it is read and exchanged rather than assigned.</summary>
     private long _lastProgressTicks;
+    /// <summary>A fast stream can deliver hundreds of chunks a second while the window paints at most ten
+    /// previews a second. Marshalling every chunk to the dispatcher just to overwrite the same pending preview
+    /// starves the UI thread, so updates are posted no faster than this; the final render in FinishStatus uses
+    /// the complete message regardless.</summary>
+    private static readonly TimeSpan StreamUiInterval = TimeSpan.FromMilliseconds(80);
     /// <summary>What the turn's own message selected. Resolved once, from the snapshot preparation just produced and
     /// the first user message of the active turn — the same rule as <see cref="ChatSessionState.IgnoreHistory"/>:
     /// editing the message mid-turn changes the next turn, not the running loop.</summary>
@@ -210,10 +216,15 @@ internal sealed class AgentHarness
                 _services.Log("Skill discovery failed: " + ex);
             }
         }
-        // Copilot Chat treats the round budget as a setting and asks before spending more rather than dying
-        // at a fixed count. Clamp after ApplyOptions so a mid-session change still takes effect this turn.
-        var limit = ChatStateLimits.ClampToolRounds(_services.Settings.MaxToolRounds);
-        var stopped = false; ChatMessage? last = null; var finish = "";
+        // opencode's loop has no default step cap: the turn runs until the model answers without a tool call. A
+        // configured limit is a soft wrap-up (tools removed and opencode's maximum-steps instruction added) rather
+        // than a hard stop, and a new user message starts the allowance over. Clamp after ApplyOptions so a
+        // mid-session change still takes effect this turn.
+        var limit = ToolRoundLimit.Clamp(_services.Settings.MaxToolRounds);
+        ChatMessage? last = null; var finish = "";
+        var roundLimitNoted = false;
+        var overAllowanceLogged = false;
+        var ignoredWrapUpCall = false;
         // What automatic verification last reported, and what the model is told when it answers with prose
         // instead of fixing it. One flag for both checks: from the model's side "the last verification
         // failed" is one state, and the reminder is only the wording that goes with whichever check it was.
@@ -232,6 +243,13 @@ internal sealed class AgentHarness
         var ignoreHistory = session.IgnoreHistory;
         for (var round = 1; ; round++)
         {
+            var wrapUp = ToolRoundLimit.ShouldWrapUp(round, limit);
+            if (wrapUp && !roundLimitNoted)
+            {
+                roundLimitNoted = true;
+                _view.AddToolNote("", "Tool-round wrap-up limit (" + limit + ") reached — asking the model to finish without tools. Send another message to continue.", true, null, null, null);
+            }
+            var requestToolCalling = _services.Settings.EnableToolCalling && !wrapUp;
             var assistant = new ChatMessage { Role = "assistant" };
             transcript.Add(assistant); last = assistant;
             finish = "";
@@ -256,8 +274,16 @@ internal sealed class AgentHarness
                          && checkpoint.Covered <= raw.Count && checkpoint.Text.Length > 0
                 ? ContextCompaction.Merge(raw, checkpoint.Covered, checkpoint.Text, ContextCompaction.RequestMessage(raw))
                 : raw;
-            var context = _services.Settings.EnableToolCalling
-                ? _view.ActiveTurn?.Context
+            // Read once on the UI thread; the request building and size measurement below walk the whole transcript
+            // and serialize it several times, so they run on a worker. Doing that synchronously here is what made
+            // Visual Studio stop responding while a long turn was between rounds.
+            var mode = _view.Mode;
+            var enableFileEditing = _services.Settings.EnableFileEditing;
+            var enableTerminalTools = _services.Settings.EnableTerminalTools;
+            // The wrap-up step has no tools either, so it gets the same inlined excerpts as a conversation with tool
+            // calling switched off: a path alone is no use to a model that cannot open it.
+            var context = requestToolCalling
+                ? _view.ActiveTurn?.Context?.ToList()
                 : AgentPrompt.InlineFiles(_view.ActiveTurn?.Context, _view.ReadAttachedText);
             var errors = BuildDiagnostics.ToStandingNote(await SolutionBuild.ReadErrorListAsync().ConfigureAwait(true));
             // Shells that ended since the previous round, delivered the way the Error List is: in the request, not
@@ -267,11 +293,25 @@ internal sealed class AgentHarness
             var shellNotes = ShellNotice.Block(_shellNotices);
             // Null offers the live snapshot; a message that narrowed the turn, or said nothing about MCP at all,
             // pins exactly what it may call instead.
-            var mcpTools = _selection.PinnedDefinitions;
-            var tools = _services.ToolsFor(mcpTools, _skillPlan.OffersTools);
+            var mcpTools = wrapUp ? Array.Empty<ToolDefinition>() : _selection.PinnedDefinitions;
+            var tools = wrapUp ? Array.Empty<ToolDefinition>() : _services.ToolsFor(mcpTools, _skillPlan.OffersTools);
+            var plainTools = wrapUp ? Array.Empty<ToolDefinition>() : _services.ToolsFor(Array.Empty<ToolDefinition>(), _skillPlan.OffersTools);
+            var roundNotice = wrapUp ? ToolRoundLimit.MaxStepsPrompt : null;
             var requestLimit = ModelRequestBudget.Limit(_model, _services.Settings);
-            var fixedRequest = AgentPrompt.Build(new List<ChatMessage>(), context, _view.Mode, _services.Settings.EnableToolCalling, _services.Settings.EnableFileEditing, _services.Settings.EnableTerminalTools, repoInstructions, errors, mcp.Instructions, _mcpHint, _skillPlan.Instructions, workspaceNotes, shellNotes);
-            var historyLimit = ModelRequestBudget.HistoryAllowance(requestLimit, fixedRequest, tools);
+            var mcpInstructions = wrapUp ? null : mcp.Instructions;
+            var mcpHintForRequest = wrapUp ? null : _mcpHint;
+            var skillInstructions = wrapUp ? null : _skillPlan.Instructions;
+            var sizing = await Task.Run(() =>
+            {
+                var fixedRequest = AgentPrompt.Build(new List<ChatMessage>(), context, mode, requestToolCalling, enableFileEditing, enableTerminalTools, repoInstructions, errors, mcpInstructions, mcpHintForRequest, skillInstructions, workspaceNotes, shellNotes, roundNotice);
+                var historyLimit = ModelRequestBudget.HistoryAllowance(requestLimit, fixedRequest, tools);
+                var requestChars = (long)RequestBudget.Size(prompt, tools) + RequestBudget.Size(fixedRequest, null);
+                var overChars = historyLimit <= 0 || RequestBudget.Size(prompt, null) > historyLimit;
+                return new RoundSizing(fixedRequest, historyLimit, requestChars, overChars);
+            }).ConfigureAwait(true);
+            token.ThrowIfCancellationRequested();
+            var fixedRequest = sizing.FixedRequest;
+            var historyLimit = sizing.HistoryLimit;
             // A conversation is compacted before it is shortened, and only when the request has actually
             // outgrown something: under the ceiling there is nothing to save, and a checkpoint would be a call
             // spent to make the request no smaller. Two figures decide it, the way opencode decides:
@@ -286,11 +326,11 @@ internal sealed class AgentHarness
             var measured = string.Equals(session.MeasuredPromptModel, _model.Key, StringComparison.Ordinal)
                 ? session.MeasuredPromptTokens
                 : 0;
-            var requestChars = (long)RequestBudget.Size(prompt, tools) + RequestBudget.Size(fixedRequest, null);
+            var requestChars = sizing.RequestChars;
             var estimatedTokens = ContextCompaction.Estimate(measured, session.MeasuredPromptChars, requestChars);
             var window = _model.ContextWindowTokens > 0 ? _model.ContextWindowTokens : _services.Settings.FallbackContextTokens;
             var ceiling = ContextCompaction.Ceiling(window, _services.Settings.CompactionBufferTokens);
-            var overChars = historyLimit <= 0 || RequestBudget.Size(prompt, null) > historyLimit;
+            var overChars = sizing.OverChars;
             if (round == 1)
                 _view.AddToolNote("", "Context · ceiling " + (ceiling == int.MaxValue ? "none" : ceiling.ToString("N0"))
                         + " tokens (window " + window + ", buffer " + (ceiling == int.MaxValue ? 0 : window - ceiling)
@@ -298,13 +338,13 @@ internal sealed class AgentHarness
                         + (measured > 0 ? measured + " measured + estimate since" : "estimated from size")
                         + "); history allowance " + Math.Max(0, historyLimit) + " characters",
                     true, null,
-                    "Compaction is decided in tokens: the model's window less a buffer, against the last response's reported prompt count plus an estimate of what changed since. The character allowance is a separate hard safety bound on the built request. Neither is an exact token count.",
+                    "Compaction is decided in tokens: the model's window less a buffer, against the last response's reported prompt count plus an estimate of what changed since. The character allowance is the same window converted at two characters per token, used to trim old tool results before sending. Neither is an exact token count, and the provider's own limit has the final say.",
                     null);
-            // The allowance is an estimate, so it decides only whether folding the old part is worth a call. Whether
-            // the request may be sent is decided below, against the request that was actually built. A provider's
-            // "too long" rejection has one more answer, below: fold and send the same round again. A chat that
-            // ignores its earlier turns already sends only this turn, so there is nothing a checkpoint could stand
-            // in for — its transcript is what the character bound and the provider's own ceiling still apply to.
+            // The allowance is an estimate, so it decides whether folding the old part is worth a call. The final
+            // answer on whether a request is too long is the provider's: a request that is still over the estimate
+            // is sent, and a "too long" rejection is answered below by folding and sending the same round again
+            // (opencode's overflow path). A chat that ignores its earlier turns already sends only this turn, so
+            // there is nothing a checkpoint could stand in for — its transcript is what the provider still limits.
             if (!ignoreHistory && _services.Settings.AutoCompaction &&
                 (ContextCompaction.Due(estimatedTokens, ceiling) || overChars))
                 prompt = await CompactAsync(raw, _model, token, CompactionTrigger.Auto, 0).ConfigureAwait(true);
@@ -320,58 +360,82 @@ internal sealed class AgentHarness
             // sent again. The turn does not end one request short of the answer the user asked for.
             for (var attempt = 1; ; attempt++)
             {
-                // Sanitizing is what keeps the request valid: every tool result must answer a call the assistant
-                // announced and every announced call must be answered, or an OpenAI-compatible server rejects
-                // the whole transcript. A cancelled tool batch or a history loaded from an older build can
-                // otherwise leave the two out of step.
-                var history = ChatStateLimits.Sanitize(prompt);
-                // Built here, not stored: the system prompt and the attachment block are added at request time and
-                // the transcript keeps only what the user typed and what the model answered.
-                // With the tools switched off an attached file is only a path, and the model has no way to open it,
-                // so a bounded excerpt goes with the request instead. The turn keeps the path either way, so the
-                // chat and the stored session are unaffected by which way the setting is set.
-                // The error list is read every round rather than once a turn, because its whole value is being
-                // current and a round that just edited a file is exactly when it has changed. Read, not built —
-                // it is a walk over items already in the window — and the block says so, so an entry that predates
-                // this turn is not read as the result of it. It joins the system prompt and never _history: that is
-                // rebuilt per request, so this needs no sanitizing, costs the stored conversation nothing, and
-                // goes away by itself once the list is clean.
-                var request = AgentPrompt.Build(history, context, _view.Mode, _services.Settings.EnableToolCalling, _services.Settings.EnableFileEditing, _services.Settings.EnableTerminalTools, repoInstructions, errors, mcp.Instructions, _mcpHint, _skillPlan.Instructions, workspaceNotes, shellNotes);
-
-                // Measured, not estimated. What the transport refuses on is this serialized request, and the
-                // allowance above is a few thousand characters short of it by construction: the instruction block is
-                // costed before it is written, the JSON around the text costs more than the text, and a server can
-                // add a tool between two rounds. Nothing is dropped to fit — an old result loses only its body and
-                // keeps the call it answers — because a result that answers no call is refused by the whole server.
-                var attemptTools = tools;
-                var sentMcpTools = mcpTools;
-                var fit = RequestFitting.Fit(request, attemptTools, requestLimit);
-                if (!fit.Fits)
+                // Sanitizing, building the request copy and fitting it are pure work over the transcript. They
+                // are done on a worker and handed back as plain data: the window stays responsive between rounds,
+                // and the same transcript snapshot the network call will use is what gets measured.
+                var attemptPrompt = prompt;
+                var prepared = await Task.Run(() =>
                 {
-                    // Still over by measurement, so the round continues without the MCP schemas instead of the turn
-                    // ending on them. They are the one part of a request that can be left out and still leave a turn
-                    // that works: the built-in tools stay, and the rounds already spent behind it stay with them. The
-                    // prompt is rebuilt without the MCP block, because a server offered no MCP tool must not be told
-                    // about one. A turn that gets here has lost nothing it had: it never had a sendable request.
-                    var plainTools = _services.ToolsFor(Array.Empty<ToolDefinition>(), _skillPlan.OffersTools);
-                    var plainRequest = AgentPrompt.Build(history, context, _view.Mode, _services.Settings.EnableToolCalling, _services.Settings.EnableFileEditing, _services.Settings.EnableTerminalTools, repoInstructions, errors, null, null, _skillPlan.Instructions, workspaceNotes, shellNotes);
-                    var plain = RequestFitting.Fit(plainRequest, plainTools, requestLimit);
-                    // Only worth taking if the schemas are lighter than they were: with no MCP tool in the request
-                    // this is the same request again, and saying it was sent without them would be false.
-                    if (plain.ToolChars >= fit.ToolChars) throw new InvalidOperationException(fit.Describe());
-                    // Shortening reached its floor and the schemas were already left out: say what the request is
-                    // made of rather than only that it is too big, so the reader knows which part to give up.
-                    if (!plain.Fits) throw new InvalidOperationException(plain.Describe());
-                    fit = plain;
-                    attemptTools = plainTools;
-                    sentMcpTools = Array.Empty<ToolDefinition>();
-                    // Once a turn: the transcript only grows, so from here every round takes the same path, and the
-                    // row would otherwise be repeated for the rest of the turn.
-                    if (!mcpDropped)
+                    // Sanitizing is what keeps the request valid: every tool result must answer a call the
+                    // assistant announced and every announced call must be answered, or an OpenAI-compatible
+                    // server rejects the whole transcript. A cancelled tool batch or a history loaded from an
+                    // older build can otherwise leave the two out of step.
+                    var history = ChatStateLimits.Sanitize(attemptPrompt);
+                    // Built here, not stored: the system prompt and the attachment block are added at request
+                    // time and the transcript keeps only what the user typed and what the model answered. With
+                    // the tools switched off an attached file is only a path, and the model has no way to open
+                    // it, so a bounded excerpt goes with the request instead. The turn keeps the path either way,
+                    // so the chat and the stored session are unaffected by which way the setting is set.
+                    // The error list is read every round rather than once a turn, because its whole value is
+                    // being current and a round that just edited a file is exactly when it has changed. Read,
+                    // not built — it is a walk over items already in the window — and the block says so, so an
+                    // entry that predates this turn is not read as the result of it. It joins the system prompt
+                    // and never _history: that is rebuilt per request, so this needs no sanitizing, costs the
+                    // stored conversation nothing, and goes away by itself once the list is clean.
+                    var request = AgentPrompt.Build(history, context, mode, requestToolCalling, enableFileEditing, enableTerminalTools, repoInstructions, errors, mcpInstructions, mcpHintForRequest, skillInstructions, workspaceNotes, shellNotes, roundNotice);
+
+                    // Measured, not estimated. What the transport refuses on is this serialized request, and
+                    // the allowance above is a few thousand characters short of it by construction: the
+                    // instruction block is costed before it is written, the JSON around the text costs more than
+                    // the text, and a server can add a tool between two rounds. Nothing is dropped to fit — an
+                    // old result loses only its body and keeps the call it answers — because a result that
+                    // answers no call is refused by the whole server.
+                    var sentMcpTools = mcpTools;
+                    var fit = RequestFitting.Fit(request, tools, requestLimit);
+                    var droppedMcp = false;
+                    if (!fit.Fits && !wrapUp)
                     {
-                        mcpDropped = true;
-                        _view.AddToolNote("mcp", "MCP · this turn continues without MCP tool schemas: the request was over the model's budget with them, so only the built-in tools can be called", true, null, "The transcript is shortened as far as it can be first — old tool results lose their bodies and keep the calls they answer — so this is the schemas being the part that does not fit, not the conversation.", null);
+                        // Still over by measurement, so the round tries without the MCP schemas. They are the
+                        // one part of a request that can be left out and still leave a turn that works: the
+                        // built-in tools stay, and the rounds already spent behind it stay with them. The prompt
+                        // is rebuilt without the MCP block, because a server offered no MCP tool must not be told
+                        // about one. It is taken only when it actually fits: an oversized request is sent either
+                        // way and the provider decides, so dropping tools that do not make it fit would only
+                        // remove capabilities for no gain.
+                        var plainRequest = AgentPrompt.Build(history, context, mode, requestToolCalling, enableFileEditing, enableTerminalTools, repoInstructions, errors, null, null, skillInstructions, workspaceNotes, shellNotes, roundNotice);
+                        var plain = RequestFitting.Fit(plainRequest, plainTools, requestLimit);
+                        if (plain.ToolChars < fit.ToolChars && plain.Fits)
+                        {
+                            fit = plain;
+                            sentMcpTools = Array.Empty<ToolDefinition>();
+                            droppedMcp = true;
+                        }
                     }
+                    // What the anchor below is the measured half of: the request's conversation and schemas,
+                    // without the instruction block, which the provider's count already covers and which is built
+                    // the same way every round. The same measure the next round's estimate uses, so what is
+                    // subtracted is what grew.
+                    var measuredChars = (int)Math.Min(int.MaxValue, Math.Max(0L,
+                        RequestBudget.Size(fit.Messages, sentMcpTools) - RequestBudget.Size(fixedRequest, null)));
+                    return new AttemptPreparation(fit, sentMcpTools, droppedMcp, measuredChars);
+                }).ConfigureAwait(true);
+                token.ThrowIfCancellationRequested();
+                var fit = prepared.Fit;
+                var sentMcpTools = prepared.SentMcpTools;
+                // Once a turn: the transcript only grows, so from here every round takes the same path, and the row
+                // would otherwise be repeated for the rest of the turn.
+                if (prepared.DroppedMcp && !mcpDropped)
+                {
+                    mcpDropped = true;
+                    _view.AddToolNote("mcp", "MCP · this turn continues without MCP tool schemas: the request was over the model's budget with them, so only the built-in tools can be called", true, null, "The transcript is shortened as far as it can be first — old tool results lose their bodies and keep the calls they answer — so this is the schemas being the part that does not fit, not the conversation.", null);
+                }
+                if (!fit.Fits && !overAllowanceLogged)
+                {
+                    // No local refusal. opencode lets the provider's context limit decide, and a rejection folds the
+                    // conversation and retries the same round below; a request sent here is what the user asked
+                    // for, not a turn lost to a conservative estimate.
+                    overAllowanceLogged = true;
+                    _services.Log("Sending a request over the estimated allowance; the provider's limit has the final say: " + fit.Describe());
                 }
                 // Note the shortening once a turn, not once a round: the same old results qualify from the round the
                 // budget is first over, and a row every round would bury the transcript.
@@ -382,11 +446,8 @@ internal sealed class AgentHarness
                 }
 
                 _view.Streamed = 0; _view.Phase = round == 1 ? "Thinking" : "Reading the tool results";
-                // What the anchor below is the measured half of: the request's conversation and schemas, without the
-                // instruction block, which the provider's count already covers and which is built the same way every
-                // round. The same measure the next round's estimate uses, so what is subtracted is what grew.
-                sentChars = (int)Math.Min(int.MaxValue, Math.Max(0L,
-                    RequestBudget.Size(fit.Messages, sentMcpTools) - RequestBudget.Size(fixedRequest, null)));
+                sentChars = prepared.SentChars;
+                var lastStreamUi = DateTime.MinValue;
                 // A narrowed turn sends exactly the tools the message selected, a turn whose message never mentioned
                 // MCP sends none of them, and otherwise the live snapshot is used, so a list change between rounds
                 // still reaches the model on the next one.
@@ -397,20 +458,23 @@ internal sealed class AgentHarness
                         {
                             await _services.StreamAsync(_model, fit.Messages, async update =>
                             {
+                                assistant.Content += update.ContentDelta; assistant.Reasoning += update.ReasoningDelta;
+                                if (update.ToolCalls.Count > 0) assistant.ToolCalls = update.ToolCalls;
+                                if (update.FinishReason.Length > 0) finish = update.FinishReason;
+                                var now = DateTime.UtcNow;
+                                if (!update.Resumed && now - lastStreamUi < StreamUiInterval) return;
+                                lastStreamUi = now;
                                 // A continuation is a seam in the answer, so it gets a row of its own: the user has to be
                                 // able to tell a proxy timeout from the model changing its mind about what it was writing.
                                 if (update.Resumed)
                                     await _view.InvokeAsync(() => _view.AddToolNote("stream", "Stream · the connection dropped mid-answer; the rest of the answer was asked for and appended", true, null, null, null));
-                                assistant.Content += update.ContentDelta; assistant.Reasoning += update.ReasoningDelta;
-                                if (update.ToolCalls.Count > 0) assistant.ToolCalls = update.ToolCalls;
-                                if (update.FinishReason.Length > 0) finish = update.FinishReason;
                                 await _view.InvokeAsync(() =>
                                 {
                                     _view.Streamed = assistant.Content.Length;
                                     _view.Phase = assistant.Content.Length > 0 ? "Writing" : "Thinking";
-                                    _view.SetContent(bubble, assistant);
+                                    _view.SetStreamingContent(bubble, assistant);
                                 });
-                            }, token, sentMcpTools, _skillPlan.OffersTools).ConfigureAwait(true);
+                            }, token, sentMcpTools, _skillPlan.OffersTools, wrapUp).ConfigureAwait(true);
                         }
                         catch
                         {
@@ -427,7 +491,7 @@ internal sealed class AgentHarness
                         }
                     else
                     {
-                        var complete = await _services.CompleteAsync(_model, fit.Messages, token, sentMcpTools, _skillPlan.OffersTools).ConfigureAwait(true);
+                        var complete = await _services.CompleteAsync(_model, fit.Messages, token, sentMcpTools, _skillPlan.OffersTools, wrapUp).ConfigureAwait(true);
                         assistant.Content = complete.Content; assistant.Reasoning = complete.Reasoning; assistant.ToolCalls = complete.ToolCalls;
                         _view.SetContent(bubble, assistant);
                     }
@@ -461,6 +525,15 @@ internal sealed class AgentHarness
                 session.MeasuredPromptModel = _model.Key;
             }
             _view.LastExchange = _services.LastExchange; bubble.Exchange = _view.LastExchange;   // attach the raw JSON to the bubble that came from it
+            // The wrap-up call was sent with no tools and the maximum-steps rule; a server or model that still
+            // announces a tool call is not answered by running it. Keeping an unanswered call in the transcript
+            // would also make Sanitize drop the message on the next request, so the call is cleared here.
+            if (wrapUp && assistant.ToolCalls.Count > 0)
+            {
+                assistant.ToolCalls.Clear();
+                ignoredWrapUpCall = true;
+                _view.AddToolNote("", "Tool-round wrap-up limit reached — a tool call the model tried to make after tools were disabled was ignored.", false, null, null, null);
+            }
             // One assistant message per round, appended in order. Overwriting the turn's first assistant
             // instead would record every round's calls against a single message, leaving the stored turn
             // with results that answer nothing and calls that are never answered.
@@ -478,7 +551,7 @@ internal sealed class AgentHarness
                     transcript.Add(reminder);
                     _view.ActiveTurn?.Messages.Add(ChatStateLimits.CopyMessage(reminder));
                     _view.SaveSession();
-                    if (round < limit) continue;
+                    if (limit <= 0 || (round < limit && !wrapUp)) continue;
                 }
                 _view.SaveSession();
                 break;
@@ -577,30 +650,23 @@ internal sealed class AgentHarness
                 }
             }
             _view.SaveSession();   // once per round, not per tool: each save re-serializes the whole document
-
-            // The budget is only consulted once the results are in, so what goes back to the model is always
-            // a complete exchange — the same reason Copilot Chat checks at the top of its loop.
-            if (round < limit) continue;
-            if (ChatStateLimits.AtToolRoundsCeiling(limit))
-            {
-                stopped = true;
-                _view.AddToolNote("", "Stopped at the " + ChatStateLimits.MaxToolRoundsCeiling + "-round ceiling. The results so far are kept — send another message to continue from them.", false, null, null, null);
-                break;
-            }
-            var raised = ChatStateLimits.ExtendToolRounds(limit);
-            if (!await _view.AskToContinueAsync(limit, raised, token).ConfigureAwait(true)) { stopped = true; break; }
-            limit = raised;
+            // opencode's loop continues until the model answers without a tool call. The optional configured limit
+            // is enforced at the top of the next round as a wrap-up step rather than a hard stop here, so what
+            // goes back to the model is always a complete exchange.
         }
-        // Skipped when the user chose to stop: `last` is then the tool request they declined to continue, so
-        // its emptiness says nothing about the model running out of budget, and the stop note is already up.
-        if (!stopped && last != null && last.Content.Length == 0 && last.ToolCalls.Count == 0)
+        var outputTokens = OutputBudget.Resolve(_services.Settings.MaxTokens, _model);
+        var automaticBudget = _services.Settings.MaxTokens <= 0;
+        if (last != null && last.Content.Length == 0 && last.ToolCalls.Count == 0 && !ignoredWrapUpCall)
         {
             if (last.Reasoning.Length > 0)
-                _view.AddToolNote("", "The model spent its whole " + _services.Settings.MaxTokens + "-token budget on reasoning and never wrote an answer. Raise \"Maximum tokens\" in Tools ▸ Options ▸ LiteLLM.", false, null, null, null);
-            else if (finish == "length") _view.AddToolNote("", "The reply hit the " + _services.Settings.MaxTokens + "-token limit before it produced any text.", false, null, null, null);
+                _view.AddToolNote("", "The model spent its whole " + outputTokens + "-token budget" +
+                    (automaticBudget ? " (from the model's output limit)" : "") +
+                    " on reasoning and never wrote an answer. Choose a lower reasoning effort variant, raise \"Maximum tokens\" in Tools ▸ Options ▸ LiteLLM" +
+                    (automaticBudget ? ", or use a model with a larger output limit." : "."), false, null, null, null);
+            else if (finish == "length") _view.AddToolNote("", "The reply hit the " + outputTokens + "-token limit before it produced any text.", false, null, null, null);
             else throw new LiteLlmException("The model returned an empty response.", "No content or tool calls.");
         }
-        else if (!stopped && finish == "length") _view.AddToolNote("", "The reply was cut off at the " + _services.Settings.MaxTokens + "-token limit.", false, null, null, null);
+        else if (finish == "length") _view.AddToolNote("", "The reply was cut off at the " + outputTokens + "-token limit.", false, null, null, null);
         var turn = _view.ActiveTurn;
         if (turn != null) { turn.Status = ChatTurnStatus.Complete; turn.CompletedUtc = DateTime.UtcNow; }
         // The turn's own undo comes before the cost row: the two are footnotes, and the one the user may act on
@@ -956,7 +1022,7 @@ internal sealed class AgentHarness
                     ? "Nothing to compact: the newest messages already fit inside the keep the setting reserves, so no call was spent"
                     : "Context · compaction was due but there was nothing before the verbatim tail to fold into a checkpoint",
                 false, null,
-                "The tail kept word for word is \"Keep beside the checkpoint (tokens)\" in Options · Context: lower it to fold more of the conversation, or send more messages so something sits before the tail. A request that is over the ceiling with nothing foldable is shortened by the character bound instead, and the provider's own ceiling still applies.", null);
+                "The tail kept word for word is \"Keep beside the checkpoint (tokens)\" in Options · Context: lower it to fold more of the conversation, or send more messages so something sits before the tail. A request that is over the ceiling with nothing foldable is shortened by the estimated allowance instead, and the provider's own ceiling still applies.", null);
         }
         return covered > 0 ? ContextCompaction.Merge(messages, covered, previous!, pinned) : messages;
     }
@@ -966,6 +1032,43 @@ internal sealed class AgentHarness
     /// a model that may since have been removed from the server, and a summary is never worth failing a turn
     /// over. The id alone is accepted as well as the full key, because the key carries a server GUID and nobody
     /// should have to type one.</summary>
+    /// <summary>What one round's request sizing measured on the worker thread: the fixed instruction block, the
+    /// transcript allowance left after it and the tool schemas, and whether either figure is over.</summary>
+    private sealed class RoundSizing
+    {
+        internal RoundSizing(IReadOnlyList<ChatMessage> fixedRequest, int historyLimit, long requestChars, bool overChars)
+        {
+            FixedRequest = fixedRequest;
+            HistoryLimit = historyLimit;
+            RequestChars = requestChars;
+            OverChars = overChars;
+        }
+
+        internal IReadOnlyList<ChatMessage> FixedRequest { get; }
+        internal int HistoryLimit { get; }
+        internal long RequestChars { get; }
+        internal bool OverChars { get; }
+    }
+
+    /// <summary>What one attempt's request preparation produced on the worker thread: the fitted request, the MCP
+    /// schemas it actually carries, whether the schemas were dropped, and the measured conversation size for the
+    /// next round's anchor.</summary>
+    private sealed class AttemptPreparation
+    {
+        internal AttemptPreparation(RequestFit fit, IReadOnlyList<ToolDefinition> sentMcpTools, bool droppedMcp, int sentChars)
+        {
+            Fit = fit;
+            SentMcpTools = sentMcpTools;
+            DroppedMcp = droppedMcp;
+            SentChars = sentChars;
+        }
+
+        internal RequestFit Fit { get; }
+        internal IReadOnlyList<ToolDefinition> SentMcpTools { get; }
+        internal bool DroppedMcp { get; }
+        internal int SentChars { get; }
+    }
+
     private ModelInfo UtilityModel(ModelInfo fallback)
     {
         var key = (_services.Settings.UtilityModelKey ?? "").Trim();

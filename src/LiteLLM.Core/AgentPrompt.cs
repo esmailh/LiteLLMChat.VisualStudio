@@ -27,9 +27,9 @@ public static class AgentPrompt
     /// that can read them. Shared across the attachments of one message, so ten files cannot add up to a novel.</summary>
     private const int MaxInlineFileChars = 8000;
 
-    public static List<ChatMessage> Build(IEnumerable<ChatMessage> history, IReadOnlyList<ChatContextItem>? attachments, string mode, bool toolCalling, bool fileEditing, bool terminalTools = false, string? repoInstructions = null, string? solutionErrors = null, string? mcpInstructions = null, string? mcpToolSelection = null, string? skillsInstructions = null, string? workspaceRoots = null, string? shellNotices = null)
+    public static List<ChatMessage> Build(IEnumerable<ChatMessage> history, IReadOnlyList<ChatContextItem>? attachments, string mode, bool toolCalling, bool fileEditing, bool terminalTools = false, string? repoInstructions = null, string? solutionErrors = null, string? mcpInstructions = null, string? mcpToolSelection = null, string? skillsInstructions = null, string? workspaceRoots = null, string? shellNotices = null, string? toolRoundNotice = null)
     {
-        var messages = new List<ChatMessage> { new ChatMessage { Role = "system", Content = Instructions(mode, toolCalling, fileEditing, terminalTools, repoInstructions, solutionErrors, mcpInstructions, mcpToolSelection, skillsInstructions, workspaceRoots, shellNotices) } };
+        var messages = new List<ChatMessage> { new ChatMessage { Role = "system", Content = Instructions(mode, toolCalling, fileEditing, terminalTools, repoInstructions, solutionErrors, mcpInstructions, mcpToolSelection, skillsInstructions, workspaceRoots, shellNotices, toolRoundNotice) } };
         if (toolCalling && terminalTools)
             messages[0].Content += "\nGitLab: use run_glab with an exact arguments array for all GitLab CLI capabilities, including merge requests (mr create/view/list/merge), issues, pipelines, releases and API. Commands require user confirmation. Do not claim an MR exists until the command succeeds and returns its URL. Never include credentials in arguments.";
         messages.AddRange(history.Where(m => m != null).Select(ChatStateLimits.CopyMessage));
@@ -108,8 +108,8 @@ public static class AgentPrompt
 
     public static string Instructions(bool toolCalling, bool fileEditing) => Instructions("agent", toolCalling, fileEditing, false);
 
-    public static string Instructions(string mode, bool toolCalling, bool fileEditing, bool terminalTools = false, string? repoInstructions = null, string? solutionErrors = null, string? mcpInstructions = null, string? mcpToolSelection = null, string? skillsInstructions = null, string? workspaceRoots = null, string? shellNotices = null) =>
-        WithShells(WithErrors(WithMcp(WithRepo(WithSkills(WithToolSelection(WithWorkspace(BaseInstructions(mode, toolCalling, fileEditing, terminalTools), toolCalling ? workspaceRoots : null), mcpToolSelection), skillsInstructions), repoInstructions), mcpInstructions), solutionErrors), shellNotices);
+    public static string Instructions(string mode, bool toolCalling, bool fileEditing, bool terminalTools = false, string? repoInstructions = null, string? solutionErrors = null, string? mcpInstructions = null, string? mcpToolSelection = null, string? skillsInstructions = null, string? workspaceRoots = null, string? shellNotices = null, string? toolRoundNotice = null) =>
+        WithToolRound(WithShells(WithErrors(WithMcp(WithRepo(WithSkills(WithToolSelection(WithWorkspace(BaseInstructions(mode, toolCalling, fileEditing, terminalTools), toolCalling ? workspaceRoots : null), mcpToolSelection), skillsInstructions), repoInstructions), mcpInstructions), solutionErrors), shellNotices), toolRoundNotice);
 
     /// <summary>What the extension itself tells the model, before the project has its say. A project's own
     /// instructions are added after this rather than woven into it, so that the promises below stay one readable
@@ -255,6 +255,12 @@ Verifying the build
             : instructions +
               "\n\nBackground shells that have ended (reported by the extension, not by the user; read a log with read_file if you still need its output)\n" +
               shellNotices;
+
+    /// <summary>opencode's maximum-steps instruction, added only to the wrap-up step after a configured number of
+    /// tool rounds. It sits last because it is the rule the model has to follow on this call, overriding the
+    /// request; the tools are not offered on that call either.</summary>
+    private static string WithToolRound(string instructions, string? toolRoundNotice) =>
+        string.IsNullOrEmpty(toolRoundNotice) ? instructions : instructions + "\n\n" + toolRoundNotice;
 
     private static string Escape(string value) => value.Replace("\"", "'").Replace("\r", " ").Replace("\n", " ");
 }

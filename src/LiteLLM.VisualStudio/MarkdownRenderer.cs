@@ -21,46 +21,91 @@ internal static class MarkdownRenderer
     /// without the word in front of it. Null leaves every match exactly as the text spells it.</param>
     internal static FrameworkElement Render(string markdown, Action<FileReference>? openFile = null, Func<string, SymbolLocation?>? resolveSymbol = null, Action<SymbolLocation>? openSymbol = null, Func<string, bool>? fileExists = null)
     {
-        var panel = new StackPanel(); var lines = (markdown ?? "").Replace("\r\n", "\n").Split('\n'); var text = new System.Text.StringBuilder();
+        var panel = new StackPanel();
+        foreach (var part in Parts(markdown, openFile, resolveSymbol, openSymbol, fileExists)) part(panel);
+        return panel;
+    }
+
+    /// <summary>Renders one logical piece of a reply at a time, each as an action that appends one child to the
+    /// panel it is given. Building every rich text box of a long answer in a single dispatcher call blocked Visual
+    /// Studio for hundreds of milliseconds at the end of a round; the window can build the pieces across dispatcher
+    /// slices with this while <see cref="Render"/> keeps the synchronous form needed for replay.</summary>
+    internal static IEnumerable<Action<Panel>> Parts(string markdown, Action<FileReference>? openFile = null, Func<string, SymbolLocation?>? resolveSymbol = null, Action<SymbolLocation>? openSymbol = null, Func<string, bool>? fileExists = null)
+    {
+        var lines = (markdown ?? "").Replace("\r\n", "\n").Split('\n'); var text = new System.Text.StringBuilder();
         for (var i = 0; i < lines.Length; i++)
         {
-            if (lines[i].StartsWith("```")) { Flush(panel, text, openFile, resolveSymbol, openSymbol, fileExists); var language = lines[i].Substring(3).Trim(); var code = new System.Text.StringBuilder(); while (++i < lines.Length && !lines[i].StartsWith("```")) code.AppendLine(lines[i]); panel.Children.Add(CodeBlock(code.ToString().TrimEnd(), language)); }
+            if (lines[i].StartsWith("```"))
+            {
+                if (text.Length > 0)
+                {
+                    var chunk = text.ToString(); text.Clear();
+                    foreach (var step in TextChunkParts(chunk, openFile, resolveSymbol, openSymbol, fileExists)) yield return step;
+                }
+                var language = lines[i].Substring(3).Trim(); var code = new System.Text.StringBuilder();
+                while (++i < lines.Length && !lines[i].StartsWith("```")) code.AppendLine(lines[i]);
+                var codeText = code.ToString().TrimEnd();
+                yield return panel => panel.Children.Add(CodeBlock(codeText, language));
+            }
             else text.AppendLine(lines[i]);
         }
-        Flush(panel, text, openFile, resolveSymbol, openSymbol, fileExists); return panel;
+        if (text.Length > 0)
+        {
+            var last = text.ToString();
+            foreach (var step in TextChunkParts(last, openFile, resolveSymbol, openSymbol, fileExists)) yield return step;
+        }
     }
-    private static void Flush(Panel panel, System.Text.StringBuilder value, Action<FileReference>? openFile, Func<string, SymbolLocation?>? resolveSymbol, Action<SymbolLocation>? openSymbol, Func<string, bool>? fileExists)
+
+    /// <summary>A block of prose as a sequence of small steps: the selectable view first, then one line at a time
+    /// into its document. The finished document is exactly the one the single-call renderer built, but a long
+    /// answer no longer spends one slice creating every run in it.</summary>
+    private static IEnumerable<Action<Panel>> TextChunkParts(string value, Action<FileReference>? openFile, Func<string, SymbolLocation?>? resolveSymbol, Action<SymbolLocation>? openSymbol, Func<string, bool>? fileExists)
     {
-        if (value.Length == 0) return;
-        var content = value.ToString().TrimEnd();
+        if (value.Length == 0) yield break;
+        var content = value.TrimEnd();
         var lines = content.Split('\n');
-        var blocks = new List<Block>();
+        FlowDocument? document = null;
+        RichTextBox? view = null;
         Paragraph? paragraph = null;
         FlowDirection? direction = null;
+        var firstParagraph = true;
+        // Materialised eagerly so the first step only builds the view and later steps cannot mutate a shared builder.
+        yield return panel =>
+        {
+            document = new FlowDocument { PagePadding = new Thickness(0) };
+            view = SelectableDocument(document);
+            panel.Children.Add(view);
+        };
         // One paragraph has one base direction for every line in it. A line that switches language therefore starts
         // its own paragraph: an English-only line — a path, a file name, a sentence copied from code — stays at the
         // left of the bubble instead of following the Persian text around it to the right. A blank line keeps the
         // direction of the line before it so it does not split a block in two by itself.
         for (var i = 0; i < lines.Length; i++)
         {
-            var lineDirection = lines[i].Trim().Length == 0 && direction != null ? direction.Value : TextDirection.For(lines[i]);
-            if (paragraph == null || lineDirection != direction)
+            var line = lines[i];
+            var isLast = i == lines.Length - 1;
+            var lineDirection = line.Trim().Length == 0 && direction != null ? direction.Value : TextDirection.For(line);
+            yield return panel =>
             {
-                paragraph = new Paragraph
+                if (paragraph == null || lineDirection != direction)
                 {
-                    // The outer margins belong to the first and last paragraph only; consecutive blocks have to sit
-                    // as close together as the LineBreaks they replace did.
-                    Margin = new Thickness(1, blocks.Count == 0 ? 2 : 0, 1, 0),
-                    FlowDirection = lineDirection
-                };
-                blocks.Add(paragraph);
-                direction = lineDirection;
-            }
-            else paragraph.Inlines.Add(new LineBreak());
-            AddLine(paragraph, lines[i], openFile, resolveSymbol, openSymbol, fileExists);
+                    paragraph = new Paragraph
+                    {
+                        // The outer margins belong to the first and last paragraph only; consecutive blocks have to sit
+                        // as close together as the LineBreaks they replace did.
+                        Margin = new Thickness(1, firstParagraph ? 2 : 0, 1, 0),
+                        FlowDirection = lineDirection
+                    };
+                    if (firstParagraph && view != null) view.FlowDirection = lineDirection;
+                    firstParagraph = false;
+                    document!.Blocks.Add(paragraph);
+                    direction = lineDirection;
+                }
+                else paragraph.Inlines.Add(new LineBreak());
+                AddLine(paragraph, line, openFile, resolveSymbol, openSymbol, fileExists);
+                if (isLast) paragraph.Margin = new Thickness(1, paragraph.Margin.Top, 1, 2);
+            };
         }
-        if (paragraph != null) paragraph.Margin = new Thickness(1, paragraph.Margin.Top, 1, 2);
-        panel.Children.Add(Selectable(blocks)); value.Clear();
     }
 
     /// <summary>Adds one line's bold, inline code and file links to the paragraph that owns its direction.</summary>
@@ -181,6 +226,15 @@ internal static class MarkdownRenderer
         // across the whole chunk, and a code block gets a box of its own.
         var document = new FlowDocument { PagePadding = new Thickness(0) };
         foreach (var block in blocks) document.Blocks.Add(block);
+        var view = SelectableDocument(document);
+        // Each block sets its own direction from its text; the box takes the first one only so an empty document
+        // still has a defined direction. Code blocks override both to LTR.
+        view.FlowDirection = blocks.Count > 0 ? blocks[0].FlowDirection : FlowDirection.LeftToRight;
+        return view;
+    }
+
+    private static RichTextBox SelectableDocument(FlowDocument document)
+    {
         var view = new RichTextBox
         {
             IsReadOnly = true,
@@ -212,9 +266,6 @@ internal static class MarkdownRenderer
         // answered here instead of being passed up; selection and Ctrl+C are untouched, they do not need scrolling.
         view.AddHandler(FrameworkElement.RequestBringIntoViewEvent,
             new RequestBringIntoViewEventHandler((s, e) => e.Handled = true), true);
-        // Each block sets its own direction from its text; the box takes the first one only so an empty document
-        // still has a defined direction. Code blocks override both to LTR.
-        view.FlowDirection = blocks.Count > 0 ? blocks[0].FlowDirection : FlowDirection.LeftToRight;
         // The shell's own tool-window text colour, by its own key. This is what the answer itself is drawn in, so a key
         // the theme dictionary does not answer leaves every reply in WPF's default black — which is invisible on a dark
         // theme, and was.

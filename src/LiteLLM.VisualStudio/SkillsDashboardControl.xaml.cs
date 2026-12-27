@@ -6,9 +6,11 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using DTE = EnvDTE.DTE;
 using LiteLLM.Core;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.Win32;
 
 namespace LiteLLM.VisualStudio;
 
@@ -340,21 +342,53 @@ public partial class SkillsDashboardControl : UserControl
 
     private void Import_Click(object sender, RoutedEventArgs e)
     {
+        if (!(sender is UIElement target)) return;
+        var menu = new ContextMenu { PlacementTarget = target, Placement = PlacementMode.Bottom };
+        if (TryFindResource(typeof(ContextMenu)) is Style menuStyle) menu.Style = menuStyle;
+        var file = new MenuItem { Header = "From skill file… (SKILL.md)" };
+        var folder = new MenuItem { Header = "From skill folder…" };
+        if (TryFindResource(typeof(MenuItem)) is Style itemStyle) { file.Style = itemStyle; folder.Style = itemStyle; }
+        file.Click += (s, args) => ImportFromFile();
+        folder.Click += (s, args) => ImportFromFolder();
+        menu.Items.Add(file);
+        menu.Items.Add(folder);
+        menu.IsOpen = true;
+    }
+
+    private void ImportFromFile()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Import skill file",
+            Filter = "Skill files (SKILL.md, *.md)|SKILL.md;*.md|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog() != true) return;
+        RunImport(ImportScope(), dialog.FileName, fromFile: true);
+    }
+
+    private void ImportFromFolder()
+    {
         var scope = ImportScope();
         if (!PickFolder(out var source)) return;
+        RunImport(scope, source, fromFile: false);
+    }
+
+    private void RunImport(SkillScope scope, string source, bool fromFile)
+    {
         try
         {
             var options = OptionsFor(_solutionRoot);
-            var result = SkillStorage.Import(options, scope, source, overwrite: false);
+            var result = Import(options, scope, source, fromFile, overwrite: false);
             if (!result.Ok && result.Error.IndexOf("already exists", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 var replace = MessageBox.Show(
                     result.Error + Environment.NewLine + Environment.NewLine +
-                    "Replace the existing folder with the imported one? The existing skill will be removed first, " +
+                    "Replace the existing skill with the imported one? The existing skill will be removed first, " +
                     "and only if the copy succeeds is the new one put in its place.",
                     "Replace skill", MessageBoxButton.YesNo, MessageBoxImage.Warning);
                 if (replace == MessageBoxResult.Yes)
-                    result = SkillStorage.Import(options, scope, source, overwrite: true);
+                    result = Import(options, scope, source, fromFile, overwrite: true);
             }
             if (!result.Ok)
             {
@@ -375,6 +409,12 @@ public partial class SkillsDashboardControl : UserControl
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
+
+    private static SkillStorageResult Import(SkillDiscoveryOptions options, SkillScope scope, string source,
+        bool fromFile, bool overwrite) =>
+        fromFile
+            ? SkillStorage.ImportFile(options, scope, source, overwrite)
+            : SkillStorage.Import(options, scope, source, overwrite);
 
     private void OpenPersonal_Click(object sender, RoutedEventArgs e)
     {

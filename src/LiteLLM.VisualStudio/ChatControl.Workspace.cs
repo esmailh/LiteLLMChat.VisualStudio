@@ -18,6 +18,8 @@ public partial class ChatControl
     private readonly Dictionary<Guid, Expander> _changeSections = new Dictionary<Guid, Expander>();
     private int _approvalsWaiting;
     private bool _wasBusy;
+    private string? _activityTooltip;
+    private string? _activityCaption;
     internal Action<string>? ActivityCaptionChanged;
     internal void RefreshActivityCaption() => UpdateActivity();
 
@@ -27,10 +29,21 @@ public partial class ChatControl
         var running = _wasBusy && !_disposed;
         ActivityDot.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         ActivityDot.Fill = _approvalsWaiting > 0 ? Brushes.Goldenrod : Brushes.LimeGreen;
-        ActivityDot.ToolTip = _approvalsWaiting > 0 ? "Waiting for your approval" : _phase;
+        var tooltip = _approvalsWaiting > 0 ? "Waiting for your approval" : _phase;
+        if (!string.Equals(_activityTooltip, tooltip, StringComparison.Ordinal))
+        {
+            _activityTooltip = tooltip;
+            ActivityDot.ToolTip = tooltip;
+        }
         // The shell owns tab colours. A coloured glyph in the caption also survives auto-hide.
-        ActivityCaptionChanged?.Invoke(running && !IsKeyboardFocusWithin
-            ? (_approvalsWaiting > 0 ? "🟡 LiteLLM Chat" : "🟢 LiteLLM Chat") : "LiteLLM Chat");
+        // Writing the same caption again on every tick made the shell redraw its tab for no reason.
+        var caption = running && !IsKeyboardFocusWithin
+            ? (_approvalsWaiting > 0 ? "🟡 LiteLLM Chat" : "🟢 LiteLLM Chat") : "LiteLLM Chat";
+        if (!string.Equals(_activityCaption, caption, StringComparison.Ordinal))
+        {
+            _activityCaption = caption;
+            ActivityCaptionChanged?.Invoke(caption);
+        }
     }
     private void ApprovalWaiting(bool waiting)
     {
@@ -53,10 +66,22 @@ public partial class ChatControl
         if (!_changeSections.TryGetValue(turnId, out var section) || !Messages.Children.Contains(section))
         {
             section = new Expander { Margin = new Thickness(0, 4, 0, 12), IsExpanded = false };
+            var id = turnId;
+            section.Expanded += (s, e) =>
+            {
+                if (_checkpoints.TryGetValue(id, out var current) && current.Count > 0)
+                    section.Content = BuildChangesPanel(id, current);
+            };
             _changeSections[turnId] = section;
             Messages.Children.Add(section);
         }
         section.Header = "Changes · " + changes.Select(c => c.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() + " files";
+        // Diffs are built only when the section is actually open: replaying a conversation used to create
+        // one read-only TextBox per captured edit for a section that starts collapsed.
+        section.Content = section.IsExpanded ? BuildChangesPanel(turnId, changes) : null;
+    }
+    private StackPanel BuildChangesPanel(Guid turnId, List<AppliedEdit> changes)
+    {
         var panel = new StackPanel();
         panel.Children.Add(new TextBlock { Text = "Captured LiteLLM file edits only; not Claude, terminal or MCP changes. In-memory checkpoints; restore refuses conflicts.", TextWrapping = TextWrapping.Wrap });
         foreach (var edit in changes)
@@ -83,7 +108,8 @@ public partial class ChatControl
             if (MessageBox.Show("Restore all captured edits of this turn?", "Checkpoint", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
             await RestoreCheckpointAsync(null, changes); RefreshChanges(turnId);
         };
-        panel.Children.Add(all); section.Content = panel;
+        panel.Children.Add(all);
+        return panel;
     }
     private async Task RestoreCheckpointAsync(AppliedEdit? edit, IReadOnlyList<AppliedEdit>? changes)
     {

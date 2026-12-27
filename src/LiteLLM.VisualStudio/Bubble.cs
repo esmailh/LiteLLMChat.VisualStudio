@@ -15,4 +15,14 @@ internal sealed class Bubble
     internal ProgressBar? Bar;
     internal ChatMessage? Message;
     internal HttpExchange? Exchange;
+    /// <summary>The cheap plain-text element shown while a reply streams. Replaced by the full markdown
+    /// render when the round finishes; kept on the bubble so a chunk updates one TextBlock instead of
+    /// rebuilding the whole rich document.</summary>
+    internal TextBlock? StreamView;
+    /// <summary>True once the bubble was drawn by the streaming path, so <c>FinishStatus</c> knows it
+    /// owes the user the full markdown render (links, bold, code blocks, selection) at completion.</summary>
+    internal bool NeedsFinalRender;
+    /// <summary>The bubble's in-progress incremental render, or null. Clearing it cancels that job without
+    /// cancelling another bubble's render, which a shared counter could not tell apart.</summary>
+    internal object? RenderJob;
 }

@@ -11,7 +11,26 @@ public sealed class ModelRequestBudgetTests
         var settings = new UserSettings { MaxTokens = 8192 };
         Assert.Equal(42600, ModelRequestBudget.Limit(new ModelInfo { ContextWindowTokens = 32768 }, settings));
         Assert.Equal(0, ModelRequestBudget.Limit(new ModelInfo { ContextWindowTokens = 4096 }, settings));
-        Assert.Equal(300000, ModelRequestBudget.Limit(new ModelInfo { ContextWindowTokens = 1000000 }, settings));
+        Assert.Equal(1783616, ModelRequestBudget.Limit(new ModelInfo { ContextWindowTokens = 1000000 }, settings));
+    }
+
+    [Fact]
+    public void AutomaticOutputBudgetUsesTheModelsLimitWhenKnown()
+    {
+        var settings = new UserSettings { MaxTokens = OutputBudget.Auto };
+        var model = new ModelInfo { ContextWindowTokens = 372000, OutputWindowTokens = 32000 };
+        Assert.Equal(605600, ModelRequestBudget.Limit(model, settings));
+    }
+
+    [Fact]
+    public void AWindowLargeEnoughIsNotCappedAtThreeHundredThousandCharacters()
+    {
+        // The old fixed 300 000-character cap refused requests a large model accepts. The allowance now follows
+        // the model's own window (clamped only to int.MaxValue), and the provider's rejection is what folds it.
+        var settings = new UserSettings { MaxTokens = 8192 };
+        Assert.True(ModelRequestBudget.Limit(new ModelInfo { ContextWindowTokens = 372000 }, settings) > 300000);
+        var huge = new UserSettings { MaxTokens = 1, FallbackContextTokens = 1024, ModelContextOverrides = "huge=2000000000" };
+        Assert.Equal(int.MaxValue, ModelRequestBudget.Limit(new ModelInfo { Id = "huge" }, huge));
     }
 
     [Fact]

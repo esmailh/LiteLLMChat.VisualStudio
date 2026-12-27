@@ -36,7 +36,13 @@ public sealed class UserSettings
     /// the partial answer but does not ask for the rest.</summary>
     public int StreamResumeAttempts { get; set; } = 2;
     public bool EnableStreaming { get; set; } = true;
-    public int MaxTokens { get; set; } = 8192;
+    /// <summary>Maximum output tokens for a request. Zero (the default) uses the selected model's reported
+    /// output limit, falling back to <see cref="OutputBudget.FallbackTokens"/>; a positive value overrides it
+    /// for every model. See <see cref="OutputBudget"/>.</summary>
+    public int MaxTokens { get; set; } = OutputBudget.Auto;
+    /// <summary>Written once when the old 8192 default is moved to the model's own limit, so an 8192 chosen
+    /// afterwards is kept. See <see cref="OutputBudget.Upgrade"/>.</summary>
+    public bool MaxTokensUpgraded { get; set; }
     public double Temperature { get; set; } = .2;
     public bool ShowReasoning { get; set; } = true;
     public bool EnableToolCalling { get; set; } = true;
@@ -80,8 +86,13 @@ public sealed class UserSettings
     /// <summary>Tokens kept free below the model's window before automatic compaction. Zero is the opencode
     /// default: the larger of 15% of the window and 16 000 tokens. A count that would leave no room is ignored.</summary>
     public int CompactionBufferTokens { get; set; }
-    /// <summary>Tool-calling rounds allowed before the chat asks whether to continue.</summary>
-    public int MaxToolRounds { get; set; } = ChatStateLimits.DefaultToolRounds;
+    /// <summary>Tool rounds before the model is asked to wrap up without tools. Zero (the default) is no limit:
+    /// the turn ends when the model answers without a tool call, the way opencode's loop does. See
+    /// <see cref="ToolRoundLimit"/>.</summary>
+    public int MaxToolRounds { get; set; } = ToolRoundLimit.Default;
+    /// <summary>Written once when the old hard tool-round budget is moved to the new unlimited default, so a
+    /// value chosen afterwards is kept. See <see cref="ToolRoundLimit.Upgrade"/>.</summary>
+    public bool ToolRoundsUpgraded { get; set; }
     /// <summary>Model the extension uses for its own calls — summarizing a long conversation's older messages
     /// so they can be dropped without losing the thread. A model id, or the full key from the model list when
     /// two servers offer the same id. Empty uses the model the chat is already talking to, which is what makes
@@ -184,6 +195,10 @@ public sealed class ModelInfo
     /// <summary>The configured display name when one was given, otherwise the model id.</summary>
     public string Label => string.IsNullOrEmpty(DisplayName) ? Id : DisplayName;
     public string ShortId => Label.Length <= 16 ? Label : Label.Substring(0, 15) + "…";
+    /// <summary>The selected-model text and type-to-search value: the model label with its connection, so
+    /// two connections offering the same model id stay distinguishable. A model with no connection keeps its
+    /// label alone.</summary>
+    public string PickerLabel => string.IsNullOrWhiteSpace(ServerName) ? Label : Label + " · " + ServerName.Trim();
     public override string ToString() => Label + " · " + ServerName;
 }
 public sealed class ChatMessage

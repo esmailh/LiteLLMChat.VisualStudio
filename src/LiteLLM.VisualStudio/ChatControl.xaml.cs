@@ -29,16 +29,28 @@ public partial class ChatControl : UserControl, IAgentView
     private CancellationTokenSource? _generation;
     private DispatcherTimer? _ticker;
     private Bubble? _live;
+    private DispatcherTimer? _streamRenderTimer;
+    private Bubble? _pendingStreamBubble;
+    private ChatMessage? _pendingStreamMessage;
+    private const int StreamRenderIntervalMs = 100;
     private HttpExchange? _lastExchange;
     private DateTime _started;
     private int _streamed;
     private string _phase = "Thinking";
     private string _mode = "agent";
     private bool _follow = true;
+    private bool _suppressScroll;
+    private IEnumerator<Action>? _replaySteps;
+    private int _replayTicket;
+    private const int ContentSliceMs = 35;
     private bool _narrow;
     /// <summary>Set while ReloadModels is repopulating both pickers so their SelectionChanged handlers do not
     /// treat the programmatic selection as the user choosing a model or clearing a variant.</summary>
     private bool _reloadingModels;
+    /// <summary>Set while the model picker's text or item source is being changed in code, so typing that drives
+    /// the search does not run back through the selection handler and save a half-typed query.</summary>
+    private bool _suppressModelSearch;
+    private IReadOnlyList<ModelInfo> _modelChoices = Array.Empty<ModelInfo>();
     private ChatTurnState? _activeTurn;
     private int _turnStart;
     /// <summary>What MCP looks like for the open solution, computed when the window loads and when the settings or
@@ -63,6 +75,7 @@ public partial class ChatControl : UserControl, IAgentView
     private int _loadVersion;
     private bool _disposed;
     private object? _renderedSession;
+    private bool _renderScheduled;
     private WindowEvents? _windowEvents;
     private int _slashTokenStart;
     private int _slashTokenLength;
@@ -122,7 +135,16 @@ public partial class ChatControl : UserControl, IAgentView
         public string? Command { get; set; }
     }
 
-    internal ChatControl() { InitializeComponent(); VsTheme.Apply(this); Current = this; Loaded += OnLoaded; Unloaded += OnUnloaded; SizeChanged += OnSizeChanged; }
+    internal ChatControl()
+    {
+        InitializeComponent();
+        PlanSection.Expanded += (s, e) => { if (PlanSection.IsExpanded) RefreshPlanSection(); };
+        PlanSection.Collapsed += (s, e) => PlanSection.Content = null;
+        ModelBox.AddHandler(TextBoxBase.TextChangedEvent, new TextChangedEventHandler(ModelSearch_TextChanged));
+        ModelBox.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(ModelSearch_PreviewKeyDown));
+        ModelBox.DropDownClosed += ModelSearch_DropDownClosed;
+        VsTheme.Apply(this); Current = this; Loaded += OnLoaded; Unloaded += OnUnloaded; SizeChanged += OnSizeChanged;
+    }
     /// <summary>Below this the toolbar drops under the brand instead of sharing its row.</summary>
     private const double NarrowWidth = 600;
     /// <summary>How many files the reference list holds. Past it a link still opens when the reply wrote a path
@@ -162,7 +184,7 @@ public partial class ChatControl : UserControl, IAgentView
             SessionBar.MaxWidth = Math.Max(200, width - 130);
             SessionBox.MaxWidth = 240;
         }
-        ModelBox.MaxWidth = narrow ? available : 200;
+        ModelBox.MaxWidth = narrow ? available : 260;
         if (VariantBox != null) VariantBox.MaxWidth = narrow ? available : 130;
 
         // The composer's own button strip gets the same treatment: beside the status line when there is room, and on a
@@ -250,6 +272,7 @@ public partial class ChatControl : UserControl, IAgentView
     {
         if (_disposed) return;
         _disposed = true;
+        StopStreamRender();
         UpdateActivity();
         OnUnloaded(this, new RoutedEventArgs());
         Loaded -= OnLoaded;
@@ -302,7 +325,14 @@ public partial class ChatControl : UserControl, IAgentView
         }
     }
     private void ModelsChanged(object sender, EventArgs e) => Dispatcher.Invoke(ReloadModels);
-    private void SessionsChanged(object sender, EventArgs e) => Dispatcher.Invoke(ReloadSessions);
+    private void SessionsChanged(object sender, EventArgs e)
+    {
+        if (_disposed) return;
+        // Structural changes can be raised from a worker (a scope switch finishes its load on the main thread, but the
+        // package initialization and future callers need not), so never block that thread on the dispatcher. The
+        // history list rebuild is deferred to the next dispatcher turn instead of re-entering inside the change.
+        _ = Dispatcher.BeginInvoke(new Action(() => { if (!_disposed) ReloadSessions(); }));
+    }
 
     /// <summary>One row when a background shell ends. It is drawn only for the conversation that started it: a fact
     /// about another chat's server belongs in that chat, and the model is told there by the request instead.
@@ -452,20 +482,125 @@ public partial class ChatControl : UserControl, IAgentView
     {
         if (ModelBox == null) return;
         _reloadingModels = true;
+        _suppressModelSearch = true;
         try
         {
             var selected = Services.ActiveSession.SelectedModelKey.Length > 0 ? Services.ActiveSession.SelectedModelKey : Services.Settings.SelectedModelKey;
             ModelSelection.Split(selected, out var baseKey, out var variant);
             var models = Services.Models;
+            _modelChoices = models;
             ModelBox.ItemsSource = null;
             ModelBox.ItemsSource = models;
             var model = models.FirstOrDefault(m => string.Equals(m.Key, baseKey, StringComparison.Ordinal)) ?? models.FirstOrDefault();
             ModelBox.SelectedItem = model;
+            SetModelPickerText(model?.PickerLabel ?? "");
             ReloadVariants(model, variant);
             UpdateModelToolTip(model, model == null ? "" : variant);
             StateText.Text = models.Count == 0 ? "Configure a server in the Dashboard" : string.Empty;
         }
+        finally { _suppressModelSearch = false; _reloadingModels = false; }
+    }
+    private void SetModelPickerText(string text)
+    {
+        var previous = _suppressModelSearch;
+        _suppressModelSearch = true;
+        try
+        {
+            if (!string.Equals(ModelBox.Text, text, StringComparison.Ordinal)) ModelBox.Text = text;
+            var box = ModelBox.Template?.FindName("PART_EditableTextBox", ModelBox) as TextBox;
+            if (box != null && !string.Equals(box.Text, text, StringComparison.Ordinal))
+            {
+                var caret = box.CaretIndex;
+                box.Text = text;
+                box.CaretIndex = Math.Min(caret, text.Length);
+            }
+        }
+        finally { _suppressModelSearch = previous; }
+    }
+    private void ModelSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_reloadingModels || _suppressModelSearch) return;
+        if (!(e.OriginalSource is TextBox box) || box.Name != "PART_EditableTextBox") return;
+        var query = box.Text ?? "";
+        _suppressModelSearch = true;
+        try
+        {
+            var matches = ModelSearch.Filter(_modelChoices, query);
+            var previous = ModelBox.SelectedItem as ModelInfo;
+            ModelBox.ItemsSource = matches;
+            ModelBox.SelectedItem = previous == null
+                ? null
+                : matches.FirstOrDefault(m => string.Equals(m.Key, previous.Key, StringComparison.Ordinal));
+            SetModelPickerText(query);
+            ModelBox.IsDropDownOpen = matches.Count > 0 || query.Length > 0;
+        }
+        finally { _suppressModelSearch = false; }
+    }
+    private void ModelSearch_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_reloadingModels || _suppressModelSearch) return;
+        var searching = ModelBox.IsDropDownOpen || ModelPickerHasSearchText();
+        if (!searching) return;
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            ModelBox.IsDropDownOpen = false;
+            RestoreModelPicker();
+        }
+        else if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            var choice = ModelBox.SelectedItem as ModelInfo ?? ModelBox.Items.OfType<ModelInfo>().FirstOrDefault();
+            if (choice == null)
+            {
+                ModelBox.IsDropDownOpen = false;
+                RestoreModelPicker();
+                return;
+            }
+            _suppressModelSearch = true;
+            try { ModelBox.SelectedItem = choice; }
+            finally { _suppressModelSearch = false; }
+            ApplyModelChoice(choice);
+            ModelBox.IsDropDownOpen = false;
+        }
+    }
+    private void ModelSearch_DropDownClosed(object sender, EventArgs e)
+    {
+        if (_reloadingModels || _suppressModelSearch) return;
+        RestoreModelPicker();
+    }
+    private bool ModelPickerHasSearchText()
+    {
+        var box = ModelBox.Template?.FindName("PART_EditableTextBox", ModelBox) as TextBox;
+        var text = (box?.Text ?? ModelBox.Text ?? "").Trim();
+        return !(ModelBox.SelectedItem is ModelInfo selected) || !string.Equals(text, selected.PickerLabel, StringComparison.Ordinal);
+    }
+    private void RestoreModelPicker()
+    {
+        if (_reloadingModels) return;
+        _suppressModelSearch = true;
+        try
+        {
+            var selected = Services.ActiveSession.SelectedModelKey.Length > 0 ? Services.ActiveSession.SelectedModelKey : Services.Settings.SelectedModelKey;
+            ModelSelection.Split(selected, out var baseKey, out var variant);
+            var model = _modelChoices.FirstOrDefault(m => string.Equals(m.Key, baseKey, StringComparison.Ordinal)) ?? _modelChoices.FirstOrDefault();
+            if (!ReferenceEquals(ModelBox.ItemsSource, _modelChoices)) ModelBox.ItemsSource = _modelChoices;
+            if (!ReferenceEquals(ModelBox.SelectedItem, model)) ModelBox.SelectedItem = model;
+            SetModelPickerText(model?.PickerLabel ?? "");
+            UpdateModelToolTip(model, variant);
+        }
+        finally { _suppressModelSearch = false; }
+    }
+    private void ApplyModelChoice(ModelInfo model)
+    {
+        _reloadingModels = true;
+        try { ReloadVariants(model, ""); }
         finally { _reloadingModels = false; }
+        Services.Settings.SelectedModelKey = model.Key;
+        Services.ActiveSession.SelectedModelKey = model.Key;
+        SetModelPickerText(model.PickerLabel);
+        UpdateModelToolTip(model, "");
+        Services.Save(); Services.SaveSessions();
     }
     /// <summary>The variant picker lists OpenCode's <c>default</c> first, then the model's own variants. A model
     /// without variants still shows the disabled default row so the control's meaning does not change with the
@@ -485,7 +620,8 @@ public partial class ChatControl : UserControl, IAgentView
     {
         if (model == null) return;
         var normalized = ModelSelection.NormalizeVariant(variant);
-        ModelBox.ToolTip = normalized.Length == 0 ? model.Id : model.Id + "#" + normalized;
+        var target = normalized.Length == 0 ? model.Id : model.Id + "#" + normalized;
+        ModelBox.ToolTip = string.IsNullOrWhiteSpace(model.ServerName) ? target : model.ServerName.Trim() + " · " + target;
         if (VariantBox != null)
             VariantBox.ToolTip = normalized.Length == 0 ? "Variant: default" : "Variant: " + normalized;
     }
@@ -517,42 +653,201 @@ public partial class ChatControl : UserControl, IAgentView
     }
     private void RenderSession()
     {
-        _renderedSession = Services.ActiveSession;
+        StopStreamRender();
+        var session = Services.ActiveSession;
+        _renderedSession = session;
+        // The transcript's history is the whole conversation at once; only the visual rows are built in slices,
+        // so a turn started or a retry pressed mid-replay already sees the complete history.
         ReloadBackend();
-        Messages.Children.Clear(); Messages.Children.Add(EmptyState); _history.Clear();
+        Messages.Children.Clear(); Messages.Children.Add(EmptyState);
+        _history.Clear();
+        foreach (var turn in session.Turns)
+            foreach (var message in turn.Messages)
+                _history.Add(ChatStateLimits.CopyMessage(message));
         _userPrompts.Clear();
-        foreach (var turn in Services.ActiveSession.Turns)
+        EmptyState.Visibility = _history.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        // Replaying a long conversation used to build every markdown tree in one dispatcher call, and scroll to
+        // the end once per message. Build the rows across background slices and scroll once when the replay ends.
+        _suppressScroll = true;
+        _replaySteps?.Dispose();
+        _replaySteps = ReplaySteps(session).GetEnumerator();
+        RunReplay(++_replayTicket);
+    }
+
+    /// <summary>One row, or one small part of a row, of a replayed conversation. Each action appends to the
+    /// transcript; the slices in <see cref="RunReplay"/> let paint and input run between them.</summary>
+    private IEnumerable<Action> ReplaySteps(ChatSessionState session)
+    {
+        foreach (var turn in session.Turns)
         {
             foreach (var message in turn.Messages)
             {
-                if (message.Role == "user") AddMessage("You", message.Content, false);
-                else if (message.Role == "assistant") AddMessage("Assistant", Describe(message), true);
-                else if (message.Role == "tool") AddToolNote(message.ToolName, "Tool result · " + message.ToolName, true);
-                _history.Add(ChatStateLimits.CopyMessage(message));
+                if (message.Role == "user")
+                {
+                    var content = message.Content;
+                    yield return () => AddMessage("You", content, false);
+                }
+                else if (message.Role == "assistant")
+                {
+                    foreach (var step in ReplayAssistantRow(message)) yield return step;
+                }
+                else if (message.Role == "tool")
+                {
+                    var name = message.ToolName;
+                    yield return () => AddToolNote(name, "Tool result · " + name, true);
+                }
             }
             // The build row is not one of the messages — the note behind it is a user-role message the model was
             // sent, and replaying that would put words in the user's mouth. It is stored on the turn instead and
             // drawn back from there.
-            if (turn.Build != null) AddToolNote("build", turn.Build.Summary, turn.Build.Errors == 0, null, turn.Build.Detail);
+            if (turn.Build != null)
+            {
+                var build = turn.Build;
+                yield return () => AddToolNote("build", build.Summary, build.Errors == 0, null, build.Detail);
+            }
             // After the build row, because that is the order they were drawn in a live turn.
-            if (turn.Tests != null) AddToolNote("tests", turn.Tests.Summary, turn.Tests.Errors == 0, null, turn.Tests.Detail);
+            if (turn.Tests != null)
+            {
+                var tests = turn.Tests;
+                yield return () => AddToolNote("tests", tests.Summary, tests.Errors == 0, null, tests.Detail);
+            }
             // Same reasoning as the build row: the checkpoint is the model's own text standing in for messages that
             // are still here, so it is replayed from the turn rather than re-derived, and the rows come back in
             // the order they were drawn in a live turn.
-            foreach (var summary in turn.Summaries) AddCompactionNote(summary);
+            foreach (var summary in turn.Summaries)
+            {
+                var report = summary;
+                yield return () => AddCompactionNote(report);
+            }
             // Last, as it was drawn last. A turn stored by a build that did not count usage has none.
-            if (turn.Usage != null) AddToolNote("", turn.Usage.Line, true, null, null, null);
+            if (turn.Usage != null)
+            {
+                var usage = turn.Usage;
+                yield return () => AddToolNote("", usage.Line, true, null, null, null);
+            }
         }
-        EmptyState.Visibility = _history.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        // The chip strip follows the conversation, and this switch lives on the conversation, so switching chats
-        // must redraw it as well as the messages.
-        RefreshContextBar();
-        RefreshPlanSection();
-        RefreshProjectChip();
-        foreach (var turn in Services.ActiveSession.Turns) RefreshChanges(turn.Id);
+        yield return () =>
+        {
+            // The chip strip follows the conversation, and this switch lives on the conversation, so switching chats
+            // must redraw it as well as the messages.
+            RefreshContextBar();
+            RefreshPlanSection();
+            RefreshProjectChip();
+            foreach (var turn in session.Turns) RefreshChanges(turn.Id);
+            _suppressScroll = false;
+            if (_follow) ConversationScroll.ScrollToEnd();
+        };
+    }
+
+    /// <summary>A replayed assistant reply, rendered the same way a streamed one is finished: the bubble exists
+    /// at once and its markdown blocks are built by the replay's own slices rather than in one blocking call.</summary>
+    private IEnumerable<Action> ReplayAssistantRow(ChatMessage message)
+    {
+        Bubble? bubble = null;
+        StackPanel? panel = null;
+        var content = Describe(message);
+        var openFile = new Action<FileReference>(reference => OpenLater(() => OpenReferenceAsync(reference)));
+        var index = _symbolIndex;
+        var exists = ExistingFiles();
+        var parts = index == null
+            ? MarkdownRenderer.Parts(content, openFile, null, null, exists)
+            : MarkdownRenderer.Parts(content, openFile, index.Find, location => OpenLater(() => OpenSymbolAsync(location)), exists);
+        yield return () =>
+        {
+            bubble = CreateBubble("Assistant", true);
+            bubble.Message = new ChatMessage { Role = "assistant", Content = content };
+            panel = new StackPanel { FlowDirection = TextDirection.For(content) };
+            bubble.Body.Children.Clear();
+            bubble.Body.Children.Add(panel);
+        };
+        foreach (var part in parts)
+        {
+            var step = part;
+            yield return () => step(panel!);
+        }
+    }
+
+    private void RunReplay(int ticket)
+    {
+        if (_disposed || ticket != _replayTicket || _replaySteps == null) return;
+        try
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                if (!_replaySteps.MoveNext())
+                {
+                    _replaySteps.Dispose(); _replaySteps = null;
+                    return;
+                }
+                _replaySteps.Current();
+            } while (watch.ElapsedMilliseconds < ContentSliceMs);
+        }
+        catch (Exception ex)
+        {
+            Services.Log("Conversation replay failed: " + ex);
+            _replaySteps?.Dispose(); _replaySteps = null;
+            _suppressScroll = false;
+            return;
+        }
+        if (!_disposed && ticket == _replayTicket && _replaySteps != null)
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => RunReplay(ticket)));
+    }
+
+    /// <summary>Completes a replay that is still in progress synchronously. Sending a message, opening the prompt
+    /// list or another action that reads what replay produces calls this first, so it never sees half a transcript.</summary>
+    private void FinishReplay()
+    {
+        if (_replaySteps == null) return;
+        ++_replayTicket;
+        var steps = _replaySteps;
+        _replaySteps = null;
+        try
+        {
+            while (steps.MoveNext()) steps.Current();
+        }
+        catch (Exception ex)
+        {
+            Services.Log("Conversation replay failed: " + ex);
+            _suppressScroll = false;
+        }
+        finally { steps.Dispose(); }
+    }
+
+    /// <summary>The symbol index and the file reference list finish independently during a load; both ask for a
+    /// redraw so replies gain their links. Coalescing them means one replay instead of two, and running it at
+    /// background priority lets Visual Studio finish the load and input before rebuilding the transcript.</summary>
+    private void ScheduleRenderSession()
+    {
+        if (_disposed || _renderScheduled) return;
+        _renderScheduled = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _renderScheduled = false;
+            if (_disposed || !IsLoaded || _generation != null) return;
+            RenderSession();
+        }));
     }
     private void SaveSession() => SaveSession(Services.ActiveSession, SelectedModelSelection());
-    private void SaveSession(ChatSessionState session, string? selectedModelKey = null) { session.UpdatedUtc = DateTime.UtcNow; session.SelectedModelKey = string.IsNullOrEmpty(selectedModelKey) ? session.SelectedModelKey : selectedModelKey; if (session.HasMessages && session.Title == "New chat") { var first = session.Turns.SelectMany(t => t.Messages).FirstOrDefault(m => m.Role == "user"); if (first != null) session.Title = ChatStateLimits.OneLine(first.Content, 42); } Services.SaveSessions(); }
+    private void SaveSession(ChatSessionState session, string? selectedModelKey = null)
+    {
+        var previousTitle = session.Title;
+        session.UpdatedUtc = DateTime.UtcNow;
+        session.SelectedModelKey = string.IsNullOrEmpty(selectedModelKey) ? session.SelectedModelKey : selectedModelKey;
+        if (session.HasMessages && session.Title == "New chat")
+        {
+            var first = session.Turns.SelectMany(t => t.Messages).FirstOrDefault(m => m.Role == "user");
+            if (first != null) session.Title = ChatStateLimits.OneLine(first.Content, 42);
+        }
+        Services.SaveSessions();
+        // The history drop-down shows a conversation's title. An ordinary save no longer rebuilds the whole list, so
+        // refresh the row only when the title actually changed (the first user message names a new conversation).
+        if (!string.Equals(previousTitle, session.Title, StringComparison.Ordinal))
+        {
+            if (Dispatcher.CheckAccess()) SessionBox?.Items?.Refresh();
+            else _ = Dispatcher.BeginInvoke(new Action(() => { if (!_disposed) SessionBox?.Items?.Refresh(); }));
+        }
+    }
     private async void Send_Click(object sender, RoutedEventArgs e) => await SendAsync();
 
     private async Task SendClaudeAsync(string input)
@@ -670,14 +965,19 @@ public partial class ChatControl : UserControl, IAgentView
                     Services.Log("Skill discovery for the Claude backend failed: " + ex);
                 }
             }
+            var streamPosted = 0;
             var result = await runner.RunAsync(settings.ClaudeExecutable, prompt, session.ClaudeSessionId,
                   claudeAllowedTools, settings.ClaudeDisallowedTools, workingDirectory, text =>
                 {
                     assistant.Content = text;
+                    // The CLI can report text in bursts faster than the dispatcher drains; keep at most one queued
+                    // repaint and let it read the newest text when it runs.
+                    if (Interlocked.Exchange(ref streamPosted, 1) != 0) return;
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
+                        Interlocked.Exchange(ref streamPosted, 0);
                         if (ReferenceEquals(_activeTurn, turn) && ReferenceEquals(Services.ActiveSession, session))
-                        { _streamed = text.Length; _phase = text.Length > 0 ? "Writing" : "Thinking"; SetContent(view, assistant); }
+                        { _streamed = assistant.Content.Length; _phase = assistant.Content.Length > 0 ? "Writing" : "Thinking"; SetStreamingContent(view, assistant); }
                     }));
                 }, id =>
                 {
@@ -794,6 +1094,7 @@ public partial class ChatControl : UserControl, IAgentView
         if (_disposed) return;
         var input = Composer.Text;
         if (string.IsNullOrWhiteSpace(input) || _generation != null) return;
+        FinishReplay();
         // Started before the first reply so the links exist by the time it is drawn; the turn itself never waits for
         // the index, and a solution opened after the window loaded is picked up here.
         _ = EnsureSymbolIndexAsync();
@@ -905,19 +1206,19 @@ public partial class ChatControl : UserControl, IAgentView
     ChatTurnState? IAgentView.ActiveTurn => _activeTurn;
     HttpExchange? IAgentView.LastExchange { get => _lastExchange; set => _lastExchange = value; }
     string IAgentView.Mode => _mode;
-    string IAgentView.Phase { get => _phase; set { _phase = value; UpdateActivity(); } }
+    string IAgentView.Phase { get => _phase; set { if (string.Equals(_phase, value, StringComparison.Ordinal)) return; _phase = value; UpdateActivity(); } }
     int IAgentView.Streamed { get => _streamed; set => _streamed = value; }
     string IAgentView.Status { get => StateText.Text; set => StateText.Text = value; }
     void IAgentView.RefreshAgentPlan() => RefreshPlanSection();
     Bubble IAgentView.AddAssistantBubble(string status) => AddAssistantBubble(status);
     void IAgentView.SetContent(Bubble bubble, ChatMessage message) => SetContent(bubble, message);
+    void IAgentView.SetStreamingContent(Bubble bubble, ChatMessage message) => SetStreamingContent(bubble, message);
     void IAgentView.FinishStatus(Bubble bubble) => FinishStatus(bubble);
     void IAgentView.AddToolNote(string name, string summary, bool ok, HttpExchange? exchange, string? detail, AppliedEdit? edit) => AddToolNote(name, summary, ok, exchange, detail, edit);
     void IAgentView.AddCompactionNote(CompactionReport report) => AddCompactionNote(report);
     void IAgentView.AddUndoAllNote(IReadOnlyList<AppliedEdit> edits) => AddToolNote("", edits.Count == 1
         ? "Edited 1 file this turn — right-click to undo it"
         : "Edited " + edits.Count + " files this turn — right-click to undo them all", true, null, null, null, edits);
-    Task<bool> IAgentView.AskToContinueAsync(int limit, int raised, CancellationToken token) => AskToContinueAsync(limit, raised, token);
     Task IAgentView.InvokeAsync(Action action) => Dispatcher.InvokeAsync(action).Task;
     Task<string?> IAgentView.SolutionRootAsync() => SolutionRootAsync();
     string? IAgentView.ReadAttachedText(string path) => ReadAttachedText(path);
@@ -927,48 +1228,6 @@ public partial class ChatControl : UserControl, IAgentView
         // A per-chat MCP state is set by the turn itself, from a sentence in the message (<see cref="McpChatInstruction"/>),
         // so the chip has to be redrawn when the conversation's answer changes rather than only when the settings do.
         DrawMcpChip();
-    }
-
-    /// <summary>Copilot Chat's "Continue to iterate?" checkpoint, rendered in the transcript rather than a modal
-    /// dialog so the conversation stays readable while the turn waits. Resolves true to continue with the raised
-    /// budget, false to stop — and the composer's Stop has to resolve it too, because the loop is parked on this
-    /// task rather than on the token.</summary>
-    private async Task<bool> AskToContinueAsync(int limit, int raised, CancellationToken token)
-    {
-        var body = new StackPanel();
-        body.Children.Add(new TextBlock { Text = "⚠  LiteLLM has been working on this problem for a while. It can continue to iterate, or you can send a new message to refine your prompt.", Style = (Style)FindResource("Caption"), TextWrapping = TextWrapping.Wrap });
-        body.Children.Add(new TextBlock { Text = limit + " tool rounds used. Continuing raises the budget to " + raised + ", up to " + ChatStateLimits.MaxToolRoundsCeiling + ".", Style = (Style)FindResource("Caption"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
-        var stop = new Button { Content = "Stop" };
-        var more = new Button { Content = "Continue", Style = (Style)FindResource("PrimaryButton") };
-        body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0), Children = { stop, more } });
-        var card = new Border { Style = (Style)FindResource("Card"), HorizontalAlignment = HorizontalAlignment.Left, MaxWidth = 900, Child = body, Margin = new Thickness(0, 0, 0, 12) };
-        // SetResourceReference, never an assignment: a brush handed over as a local value keeps the object it was given,
-        // so after a theme change this card would still be painting the previous theme's accent while everything around
-        // it repainted. This is the code equivalent of {DynamicResource}.
-        card.SetResourceReference(Border.BorderBrushProperty, EnvironmentColors.AccentMediumBrushKey);
-
-        var source = new TaskCompletionSource<bool>();
-        var answered = false;
-        void Answer(bool keepGoing) { if (answered) return; answered = true; stop.IsEnabled = false; more.IsEnabled = false; source.TrySetResult(keepGoing); }
-        stop.Click += (s, e) => Answer(false);
-        more.Click += (s, e) => Answer(true);
-        Messages.Children.Add(card);
-        ScrollIfFollowing();
-
-        ApprovalWaiting(true);
-        bool keepGoing;
-        try
-        {
-            // Only the task is completed from the token callback: it can fire on any thread, so it must not touch the UI.
-            using (token.Register(() => source.TrySetResult(false))) keepGoing = await source.Task.ConfigureAwait(true);
-        }
-        finally { ApprovalWaiting(false); answered = true; Messages.Children.Remove(card); }
-
-        token.ThrowIfCancellationRequested();   // stopping during the pause ends the turn as Stopped, like any other stop
-        AddToolNote("", keepGoing
-            ? "Continuing — the tool round budget is now " + raised + "."
-            : "Stopped after " + limit + " rounds of tool calls. The results so far are kept — send another message to continue from them.", keepGoing);
-        return keepGoing;
     }
 
     /// <summary>A one-line record of a tool call. The result itself stays in the model's context — echoing a whole file into the conversation is what burns the user's tokens. An edit is the one exception, and even then the diff is
@@ -1557,7 +1816,11 @@ public partial class ChatControl : UserControl, IAgentView
     /// <summary>Replaces the bubble's content, keeping the author line and any live status panel at the foot.</summary>
     private void SetContent(Bubble bubble, ChatMessage message)
     {
+        bubble.RenderJob = null;
+        CancelPendingStream(bubble);
         bubble.Message = message;
+        bubble.StreamView = null;
+        bubble.NeedsFinalRender = false;
         // Everything in the body is drawn from the message except the live panel, which belongs at the foot while
         // a turn runs. Redrawing the body as a whole is what stops a previous streamed chunk from surviving: the
         // old cleanup kept one rendered child, and that child was the first chunk of every streamed reply.
@@ -1571,15 +1834,164 @@ public partial class ChatControl : UserControl, IAgentView
         ScrollIfFollowing();
     }
 
+    /// <summary>The streaming callback runs once per token, so drawing the full markdown tree per chunk
+    /// made Visual Studio stutter on every long answer. Keep the bubble's cheap TextBlock and repaint it at
+    /// most ten times a second; the final markdown render happens once in <see cref="FinishStatus"/>.</summary>
+    private void SetStreamingContent(Bubble bubble, ChatMessage message)
+    {
+        if (_disposed) return;
+        bubble.RenderJob = null;
+        bubble.Message = message;
+        _pendingStreamBubble = bubble;
+        _pendingStreamMessage = message;
+        // Show the first bit immediately so a slow stream does not sit blank until the first timer tick.
+        if (bubble.StreamView == null) DrawStreamPreview(bubble, message);
+        if (_streamRenderTimer == null)
+        {
+            _streamRenderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(StreamRenderIntervalMs) };
+            _streamRenderTimer.Tick += (s, e) => FlushStreamPreview();
+            _streamRenderTimer.Start();
+        }
+        else if (!_streamRenderTimer.IsEnabled)
+        {
+            _streamRenderTimer.Start();
+        }
+    }
+
+    private void FlushStreamPreview()
+    {
+        var bubble = _pendingStreamBubble;
+        var message = _pendingStreamMessage;
+        _pendingStreamBubble = null; _pendingStreamMessage = null;
+        if (bubble != null && message != null && !_disposed && Messages.Children.Contains(bubble.Border))
+            DrawStreamPreview(bubble, message);
+        // A slow model can pause mid-answer; the timer has nothing to do until the next chunk, so stop it and let
+        // SetStreamingContent start it again rather than ticking ten times a second for the whole pause.
+        if (_pendingStreamBubble == null) StopStreamTimer();
+    }
+
+    private void DrawStreamPreview(Bubble bubble, ChatMessage message)
+    {
+        if (_disposed) return;
+        var body = bubble.Body;
+        var view = bubble.StreamView;
+        if (view == null || !body.Children.Contains(view))
+        {
+            body.Children.Clear();
+            view = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            view.SetResourceReference(TextBlock.ForegroundProperty, EnvironmentColors.ToolWindowTextBrushKey);
+            bubble.StreamView = view;
+            body.Children.Add(view);
+            if (bubble.Live != null) body.Children.Add(bubble.Live);
+        }
+        // Read the mutable message once: the stream callback appends to it on another thread, so reading it twice
+        // could draw the text from one chunk and choose the direction from the next.
+        var content = message.Content;
+        if (!string.Equals(view.Text, content, StringComparison.Ordinal))
+        {
+            view.Text = content;
+            view.FlowDirection = TextDirection.For(content);
+        }
+        bubble.NeedsFinalRender = true;
+        ScrollIfFollowing();
+    }
+
+    private void CancelPendingStream(Bubble bubble)
+    {
+        if (!ReferenceEquals(_pendingStreamBubble, bubble)) return;
+        _pendingStreamBubble = null; _pendingStreamMessage = null;
+        StopStreamTimer();
+    }
+
+    private void StopStreamTimer()
+    {
+        // Keep the timer instance: it is stopped between chunks so a quiet model does not tick ten times a second,
+        // and the next chunk restarts the same timer instead of allocating one per pause.
+        _streamRenderTimer?.Stop();
+    }
+
+    private void StopStreamRender()
+    {
+        _pendingStreamBubble = null; _pendingStreamMessage = null;
+        StopStreamTimer();
+        CancelReplay();
+    }
+
+    /// <summary>Cancels any conversation rows still being replayed at background priority.</summary>
+    private void CancelReplay()
+    {
+        ++_replayTicket;
+        if (_replaySteps != null) { _replaySteps.Dispose(); _replaySteps = null; }
+        _suppressScroll = false;
+    }
+
     private void FinishStatus(Bubble bubble)
     {
-        if (bubble.Live == null) return;
-        bubble.Body.Children.Remove(bubble.Live);
+        CancelPendingStream(bubble);
+        var live = bubble.Live;
         bubble.Live = null; bubble.Status = null; bubble.Bar = null;
+        var finalRender = bubble.NeedsFinalRender;
+        bubble.NeedsFinalRender = false;
+        if (finalRender && bubble.Message != null)
+            RenderStreamedContent(bubble, bubble.Message);
+        else if (live != null) bubble.Body.Children.Remove(live);
+    }
+
+    /// <summary>Commits a streamed reply as full markdown without stalling Visual Studio on one long dispatcher
+    /// call. The answer's markdown blocks are built a slice at a time at background priority, so input and paint run
+    /// between them; the plain preview was the content until this started, and the result is identical to what
+    /// <see cref="SetContent"/> builds in one go for replay and non-streaming completions.</summary>
+    private void RenderStreamedContent(Bubble bubble, ChatMessage message)
+    {
+        var job = new object();
+        bubble.RenderJob = job;
+        bubble.Message = message;
+        bubble.StreamView = null;
+        bubble.NeedsFinalRender = false;
+        var body = bubble.Body;
+        body.Children.Clear();
+        if (message.Reasoning.Length > 0 && ShowReasoning)
+            body.Children.Add(new Expander { Header = "Thinking · Show reasoning", Content = Directed(message.Reasoning), Margin = new Thickness(0, 2, 0, 6) });
+        var panel = new StackPanel { FlowDirection = TextDirection.For(message.Content) };
+        body.Children.Add(panel);
+        var openFile = new Action<FileReference>(reference => OpenLater(() => OpenReferenceAsync(reference)));
+        var index = _symbolIndex;
+        var exists = ExistingFiles();
+        var parts = index == null
+            ? MarkdownRenderer.Parts(message.Content, openFile, null, null, exists).GetEnumerator()
+            : MarkdownRenderer.Parts(message.Content, openFile, index.Find, location => OpenLater(() => OpenSymbolAsync(location)), exists).GetEnumerator();
+        void Step()
+        {
+            if (_disposed || !ReferenceEquals(bubble.RenderJob, job) || !Messages.Children.Contains(bubble.Border)) { parts.Dispose(); return; }
+            try
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                do
+                {
+                    if (!parts.MoveNext()) { parts.Dispose(); if (ReferenceEquals(bubble.RenderJob, job)) bubble.RenderJob = null; ScrollIfFollowing(); return; }
+                    parts.Current(panel);
+                } while (watch.ElapsedMilliseconds < ContentSliceMs);
+            }
+            catch (Exception ex)
+            {
+                // A reply must never disappear because a render failed: keep its plain text and log the failure.
+                Services.Log("Markdown render failed: " + ex);
+                if (ReferenceEquals(bubble.RenderJob, job)) bubble.RenderJob = null;
+                panel.Children.Clear();
+                panel.Children.Add(new TextBlock { Text = message.Content, TextWrapping = TextWrapping.Wrap });
+                parts.Dispose();
+                return;
+            }
+            ScrollIfFollowing();
+            if (!_disposed && ReferenceEquals(bubble.RenderJob, job) && Messages.Children.Contains(bubble.Border))
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Step));
+        }
+        Step();
     }
 
     private void StartTicker()
     {
+        StopStreamRender();
         _started = DateTime.UtcNow; _streamed = 0; _phase = "Thinking";
         _ticker = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _ticker.Tick += (s, e) => RefreshStatus();
@@ -1622,6 +2034,7 @@ public partial class ChatControl : UserControl, IAgentView
         // _generation is cancelled but not cleared: the running turn still owns it, and its finally block is what
         // disposes it. Nulling it here would leave that block throwing on a null.
         _generation?.Cancel();
+        StopStreamRender();
         _history.Clear(); _activeTurn = null; _lastExchange = null; _live = null; _follow = true;
         _userPrompts.Clear();
         Services.NewSession();   // fires SessionsChanged, which is what reloads the session list
@@ -2296,7 +2709,7 @@ public partial class ChatControl : UserControl, IAgentView
         var current = await SolutionRootAsync();
         if (!string.Equals(current, directory, StringComparison.OrdinalIgnoreCase)) return;
         _symbolIndex = built;
-        if (IsLoaded && _generation == null) RenderSession();
+        if (IsLoaded && _generation == null) ScheduleRenderSession();
     }
 
     private static IReadOnlyList<string> SourceFiles(string root)
@@ -2333,7 +2746,7 @@ public partial class ChatControl : UserControl, IAgentView
         // A list that was already current costs nothing to have asked for, and redrawing a whole conversation for it
         // would take the live bubble away from a turn that is still writing into it.
         if (built == null || ReferenceEquals(built, before)) return;
-        if (IsLoaded && _generation == null) RenderSession();
+        if (IsLoaded && _generation == null) ScheduleRenderSession();
     }
 
     /// <summary>The list for this workspace, read when it is missing or when the folders or the edit count moved on.
@@ -3008,14 +3421,8 @@ public partial class ChatControl : UserControl, IAgentView
 
     private void ModelBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_reloadingModels || !(ModelBox.SelectedItem is ModelInfo m)) return;
-        _reloadingModels = true;
-        try { ReloadVariants(m, ""); }
-        finally { _reloadingModels = false; }
-        Services.Settings.SelectedModelKey = m.Key;
-        Services.ActiveSession.SelectedModelKey = m.Key;
-        UpdateModelToolTip(m, "");
-        Services.Save(); Services.SaveSessions();
+        if (_reloadingModels || _suppressModelSearch || !(ModelBox.SelectedItem is ModelInfo m)) return;
+        ApplyModelChoice(m);
     }
     private void VariantBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -3078,7 +3485,7 @@ public partial class ChatControl : UserControl, IAgentView
             : " · Default permissions");
     }
     private void ConversationScroll_ScrollChanged(object sender, ScrollChangedEventArgs e) { if (e.ExtentHeightChange == 0) _follow = ConversationScroll.VerticalOffset >= ConversationScroll.ScrollableHeight - 12; }
-    private void ScrollIfFollowing() { if (_follow) ConversationScroll.ScrollToEnd(); }
+    private void ScrollIfFollowing() { if (_follow && !_suppressScroll) ConversationScroll.ScrollToEnd(); }
 
     /// <summary>Sending always returns the view to the newest message, even if the user had scrolled away: otherwise
     /// the message they just wrote is drawn off-screen and the reply streams where they cannot see it. The scroll is
@@ -3098,6 +3505,7 @@ public partial class ChatControl : UserControl, IAgentView
     /// event: the list is only read when it is shown, and a turn that is still streaming can change it underneath.</summary>
     private void Prompts_Click(object sender, RoutedEventArgs e)
     {
+        FinishReplay();
         var rows = new List<PromptRow>(_userPrompts.Count);
         for (var index = 0; index < _userPrompts.Count; index++)
             rows.Add(new PromptRow(index + 1, _userPrompts[index]));

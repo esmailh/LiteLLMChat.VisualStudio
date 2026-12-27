@@ -287,6 +287,91 @@ public sealed class SkillStorageTests
     }
 
     [Fact]
+    public void ImportFile_CopiesTheDefinitionIntoAFolderNamedForItsSkill()
+    {
+        using var temp = new SkillTestDirectory();
+        var incoming = Path.Combine(temp.Root, "incoming");
+        Directory.CreateDirectory(incoming);
+        var source = Path.Combine(incoming, "review-definition.md");
+        var content = SkillFrontmatter.Build("code-review", "Review a diff before it is committed.", "Read the diff.");
+        File.WriteAllText(source, content);
+
+        var result = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal, source);
+
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal(Path.Combine(temp.Personal, "code-review"), result.Path);
+        Assert.Equal(1, result.FilesCopied);
+        Assert.Equal(new FileInfo(source).Length, result.BytesCopied);
+        Assert.Equal(content, File.ReadAllText(Path.Combine(result.Path, "SKILL.md")));
+        Assert.Equal(new[] { Path.Combine(result.Path, "SKILL.md") }, Directory.GetFiles(result.Path));
+        Assert.Empty(Directory.GetDirectories(result.Path));
+    }
+
+    [Fact]
+    public void ImportFile_RefusesToReplaceWithoutAnExplicitOverwrite()
+    {
+        using var temp = new SkillTestDirectory();
+        var incoming = Path.Combine(temp.Root, "incoming");
+        Directory.CreateDirectory(incoming);
+        var source = Path.Combine(incoming, "alpha.md");
+        File.WriteAllText(source,
+            SkillFrontmatter.Build("alpha", "The imported description.", "Imported body."));
+        var existing = temp.WriteSkill(temp.Personal, "alpha", "The existing description.");
+
+        var refused = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal, source);
+        var before = File.ReadAllText(Path.Combine(existing, "SKILL.md"));
+
+        Assert.False(refused.Ok);
+        Assert.Contains("already exists", refused.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("The existing description.", before, StringComparison.Ordinal);
+
+        var replaced = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal, source, overwrite: true);
+
+        Assert.True(replaced.Ok, replaced.Error);
+        Assert.Equal(existing, replaced.Path);
+        Assert.Contains("The imported description.",
+            File.ReadAllText(Path.Combine(existing, "SKILL.md")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ImportFile_RefusesAnInvalidOrMissingFileAndLeavesNoPartialCopy()
+    {
+        using var temp = new SkillTestDirectory();
+
+        var missing = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal,
+            Path.Combine(temp.Root, "incoming", "absent.md"));
+        Assert.False(missing.Ok);
+        Assert.Contains("does not exist", missing.Error, StringComparison.Ordinal);
+
+        var incoming = Path.Combine(temp.Root, "incoming");
+        Directory.CreateDirectory(incoming);
+        var source = Path.Combine(incoming, "broken.md");
+        File.WriteAllText(source, "---\nname: broken\n---\nNo description.");
+
+        var result = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal, source);
+
+        Assert.False(result.Ok);
+        Assert.False(Directory.Exists(Path.Combine(temp.Personal, "broken")));
+        Assert.Empty(Directory.Exists(temp.Personal) ? Directory.GetDirectories(temp.Personal) : Array.Empty<string>());
+    }
+
+    [Fact]
+    public void ImportFile_RefusesTheDestinationFileItself()
+    {
+        using var temp = new SkillTestDirectory();
+        var existing = temp.WriteSkill(temp.Personal, "alpha", "The existing description.");
+        var source = Path.Combine(existing, "SKILL.md");
+        var before = File.ReadAllText(source);
+
+        var result = SkillStorage.ImportFile(temp.Options(), SkillScope.Personal, source, overwrite: true);
+
+        Assert.False(result.Ok);
+        Assert.Contains("already the destination", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, File.ReadAllText(source));
+        Assert.Empty(Directory.GetDirectories(existing));
+    }
+
+    [Fact]
     public void Session_KeepsSelectedSkillsAcrossASaveAndALoad()
     {
         var path = Path.Combine(Path.GetTempPath(), "litellm-session-" + Guid.NewGuid().ToString("N") + ".json");

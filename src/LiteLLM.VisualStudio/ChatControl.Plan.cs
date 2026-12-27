@@ -11,9 +11,26 @@ public partial class ChatControl
     private void RefreshPlanSection()
     {
         var session = Services.ActiveSession;
-        var panel = new StackPanel { Margin = new Thickness(12) };
-        PlanSection.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         var agentTurn = session.Turns.LastOrDefault(t => t.AgentPlan != null);
+        PlanSection.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        PlanSection.Header = PlanHeader(session, agentTurn);
+        // A collapsed Plan header is all most turns show, and building the section eagerly still created a
+        // selection box and one rendered markdown tree per step at every turn end and conversation switch.
+        // The contents are built only while the section is open.
+        if (!PlanSection.IsExpanded)
+        {
+            PlanSection.Content = null;
+            return;
+        }
+        BuildPlanContent(session, agentTurn);
+    }
+    private static string PlanHeader(ChatSessionState session, ChatTurnState? agentTurn) =>
+        agentTurn?.AgentPlan != null
+            ? "Agent plan · " + agentTurn.AgentPlan.Steps.Count(s => s.Status == "completed") + "/" + agentTurn.AgentPlan.Steps.Count + " · " + agentTurn.Status
+            : "Plan · " + session.Plan.Count(s => s.Accepted) + "/" + session.Plan.Count + " steps";
+    private void BuildPlanContent(ChatSessionState session, ChatTurnState? agentTurn)
+    {
+        var panel = new StackPanel { Margin = new Thickness(12) };
         if (agentTurn?.AgentPlan != null)
         {
             var agentPlan = agentTurn.AgentPlan;
@@ -40,9 +57,7 @@ public partial class ChatControl
         {
             list.ItemsSource = session.Plan.Select((step, i) => PlanStepRow(step.Instruction,
                 (step.Accepted ? "✓ " : step.TurnId.HasValue ? "Review " : "○ ") + (i + 1), false, selectable: false)).ToList();
-            PlanSection.Header = agentTurn?.AgentPlan != null
-                ? "Agent plan · " + agentTurn.AgentPlan.Steps.Count(s => s.Status == "completed") + "/" + agentTurn.AgentPlan.Steps.Count + " · " + agentTurn.Status
-                : "Plan · " + session.Plan.Count(s => s.Accepted) + "/" + session.Plan.Count + " steps";
+            PlanSection.Header = PlanHeader(session, agentTurn);
         }
         var actions = new WrapPanel(); panel.Children.Add(actions);
         void Add(string title, Action action) { var b = new Button { Content = title, Margin = new Thickness(3) }; b.Click += (s, args) => { if (_generation != null || !ReferenceEquals(session, Services.ActiveSession)) { MessageBox.Show("Wait for the active turn and keep this conversation selected."); return; } try { action(); Refresh(); SaveSession(); } catch (Exception ex) { MessageBox.Show(ex.Message, "Plan"); } }; actions.Children.Add(b); }

@@ -42,9 +42,20 @@ public static class ModelRequestBudget
                 capacity = value;
         }
         // Reserve output and 10% headroom. This ratio is only an estimate, particularly for non-Latin
-        // content; the provider's actual token limit remains authoritative.
-        var available = Math.Max(0L, (long)capacity - Math.Max(1, settings.MaxTokens) - Math.Max(1024L, capacity / 10L));
-        return (int)Math.Min(ChatStateLimits.MaxPromptChars, available * 2);
+        // content; the provider's actual token limit remains authoritative. There is deliberately no separate
+        // character ceiling: a fixed 300 000-character cap refused requests a larger model accepted, while the
+        // model's own window already says how much it can take. Overlong requests are compacted and, if the
+        // provider still rejects them, folded and retried rather than refused before they are sent.
+        // Reserve the request's output allowance. Automatic mode takes the model's reported output limit, but
+        // never more than half the window: an unknown model's 32 000-token fallback beside a small overridden
+        // context must not leave a prompt with no room at all.
+        var output = OutputBudget.Resolve(settings.MaxTokens, model);
+        var reserve = settings.MaxTokens > 0
+            ? Math.Max(1, output)
+            : Math.Max(1, Math.Min(output, Math.Max(1, capacity / 2)));
+        var available = Math.Max(0L, (long)capacity - reserve - Math.Max(1024L, capacity / 10L));
+        var chars = available * 2;
+        return chars >= int.MaxValue ? int.MaxValue : (int)chars;
     }
 
     public static int HistoryAllowance(int limit, IReadOnlyList<ChatMessage> fixedMessages, IReadOnlyList<ToolDefinition>? tools) =>
