@@ -1,4 +1,3 @@
-using System;
 using Newtonsoft.Json.Linq;
 using Xunit;
 
@@ -12,7 +11,7 @@ public sealed class RequestBudgetTests
         var messages = new[] { new ChatMessage { Role = "system", Content = new string('x', 200) } };
         var tools = new[] { new ToolDefinition { Function = new JObject { ["description"] = new string('y', 200) } } };
         Assert.True(RequestBudget.Size(messages, tools) > 400);
-        Assert.Throws<InvalidOperationException>(() => RequestBudget.EnsureFits(messages, tools, 300));
-        RequestBudget.EnsureFits(messages, tools, 2000);
+        Assert.True(RequestBudget.Size(messages, null) > 200);
+        Assert.True(RequestBudget.Size(messages, tools) > RequestBudget.Size(messages, null));
     }
 }

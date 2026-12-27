@@ -6,9 +6,9 @@ using Xunit;
 
 namespace LiteLLM.Core.Tests;
 
-/// <summary>A request is budgeted before it exists, so the last word on whether it may be sent is the size that is
-/// actually serialized. These tests are about that measurement: what gives way when the estimate was a little
-/// short, and what the user is told when nothing can.</summary>
+/// <summary>A request is budgeted before it exists, so the measurement decides what old tool results give way, not
+/// whether the turn may be sent: the provider's own limit has the last word, and its rejection folds the request.
+/// These tests are about that measurement and the report written to the log when a request is sent over it.</summary>
 public sealed class RequestFittingTests
 {
     [Fact]
@@ -65,15 +65,16 @@ public sealed class RequestFittingTests
     }
 
     [Fact]
-    public void ARefusalSaysWhatTheRequestIsMadeOf()
+    public void AnOversizedRequestIsReportedWithItsPartsAndStillSendable()
     {
         var fit = RequestFitting.Fit(Conversation(new string('q', 40000), rounds: 1), Tools(5000), 20000);
 
         Assert.False(fit.Fits);
+        Assert.Equal(40000, fit.Messages.First(m => m.Role == "tool").Content.Length);
         var text = fit.Describe();
-        Assert.Contains("20000-character budget", text);
+        Assert.Contains("20000-character estimated allowance", text);
         Assert.Contains("tool schemas", text);
-        Assert.Contains("No request was sent", text);
+        Assert.DoesNotContain("No request was sent", text);
     }
 
     [Fact]

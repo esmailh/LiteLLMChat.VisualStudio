@@ -9,9 +9,9 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **Two execution backends**: the built-in LiteLLM agent loop, or the Claude Code CLI for turns that should run in Claude's own harness.
 - **Ask, Agent, and Plan modes** inspired by modern coding assistants.
 - **Multiple LiteLLM gateways** with independent enable/disable controls.
-- **Model discovery** from configured `/v1/models` endpoints.
+- **Model discovery and live search** from configured `/v1/models` endpoints, with a picker that filters by model name, id and connection name as you type and shows the connection name in each model's label and tooltip.
 - **MCP servers** over stdio, Streamable HTTP, and legacy HTTP+SSE: tools, resources, prompts, per-call approval, a browser, and a live log.
-- **Streaming responses** with optional reasoning display.
+- **Streaming responses** with optional reasoning display and a responsive UI: request preparation and sizing run off the UI thread, session saves are coalesced in the background, activity updates are throttled, and final markdown and conversation replay are rendered in short background slices.
 - **Markdown rendering**, fenced code blocks, inline code, and Copy Code.
 - **Clickable file and method links**: paths in a reply open in the editor, and C# types and members named in a reply jump to their declaration.
 - **Solution-aware context**: active file, selected text, files, folders, and Problems from the Error List.
@@ -26,18 +26,29 @@ Bring an OpenAI-compatible AI assistant — or your Claude Code CLI — into Vis
 - **Conversation import and export**: the chat header exports the current chat or all non-empty chats to a plain-text JSON file, imports them back with validation and merge-by-id, and deletes all chats for the solution after confirmation — with no Dashboard Sessions page or Git sync backend.
 - **Per-model token usage** counted from what each server reported, shown in the Dashboard.
 - **Right-to-left chat rendering**, including mixed Persian/Arabic and English text.
-- **Visual Studio theme integration** for light, dark, and high-contrast environments.
+- **Modern Dashboard** for Connections, MCP and Skills: rounded cards and hero headers, pill tabs, searchable rows with tags, split-pane MCP details, a collapsible Skills locations expander and a status bar, with all existing actions preserved.
+- **Visual Studio theme integration** for light, dark, and high-contrast environments, using shell text and border brushes so Dashboard icons, selected tabs and list cards remain visible in custom dark themes.
 - **Local diagnostics** through the LiteLLM Output window and status bar.
 - **Full GitLab CLI access** with command confirmation, host detection and separately approved browser sign-in when needed, including Claude's packaged Git/GitLab wrapper.
 - **Optional RTK output compression** for supported Git commands on LiteLLM, retaining real command status and bounded raw details.
-- **Model-aware compaction** that accounts for instructions, attachments and selected MCP tool schemas before allocating history space.
+- **Model-aware compaction** that accounts for instructions, attachments and selected MCP tool schemas before allocating history space, with no fixed character ceiling and provider overflow handled by folding and retrying the round.
+- **opencode-style tool rounds**: no fixed step budget by default; an optional positive wrap-up limit asks the model to summarize without tools instead of pausing on a Continue/Stop card.
+- **Automatic output budget**: **Maximum tokens** defaults to `0`, which uses the selected model's reported output limit (fallback 32000) so reasoning models are not cut off at a fixed 8192 tokens; a positive value still overrides it for every model.
 - **Readable compaction**: a **Compacted** row opens to show what the checkpoint replaced, the structured checkpoint the model was given instead, and that the chat keeps every message; `/compact` writes one on demand.
-- **Agent Skills** with Dashboard management, manual selection and optional model-directed loading on LiteLLM.
+- **Agent Skills** with Dashboard management, manual selection and optional model-directed loading on LiteLLM, importing from either a skill folder or a single `SKILL.md` file.
 - **Model variants and request overlays**: choose a named variant per conversation from the composer (`default` clears it), define OpenCode-style provider/model/variant settings, headers and bodies per server, and let reasoning-effort variants appear automatically.
 
-This guide describes **1.8.26**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
+This guide describes **1.8.27**. The installer is **LiteLLM.VisualStudio.vsix**, with versioning inside the project/manifest. Features are not a claim of live validation against every provider, OAuth host or IDE project system.
 
-## Current release — 1.8.26 (2026-12-19)
+## Current release — 1.8.27 (2026-12-27)
+
+Version **1.8.27** makes duplicate model IDs from different connections distinguishable in the chat picker by appending the connection name to each model label and shows it in the tooltip, adds live case-insensitive search over model name, id and connection name with multiple-term matching, and switches the Stop button glyph to the standard stop square. It also follows opencode's agent loop for tool rounds, context size and output budgets: there is no fixed per-turn tool-round budget by default (the turn continues until the model answers without a tool call), a positive optional limit asks the model to wrap up without tools instead of showing a Continue/Stop card, the fixed 300000-character request ceiling is gone — the model's own window, automatic compaction, and provider-overflow fold-and-retry decide how large a request may be — and **Maximum tokens** defaults to `0` (automatic): the request uses the selected model's reported output limit (`limit.output` / `max_output_tokens`) with a 32000-token fallback for unknown models, instead of a fixed 8192-token budget that reasoning could exhaust before writing an answer. A positive value still overrides it for every model.
+
+Version **1.8.27** also targets the main causes of Visual Studio freezes during long conversations and replies. Request fitting, sizing and serialization run off the UI thread, conversation saves are coalesced into a background writer with ordered flushes, and the live document is snapshotted instead of normalized in place. Stored turns keep up to 1000 messages as a runaway guard, and trimming a very long turn preserves its leading user request; session-change notifications and session replay are coalesced and run at background priority, cancelling stale replays when the conversation changes. Streaming previews update on a timer with throttled activity rows and no duplicate refreshes, edit diffs build lazily, the inline Plan panel builds content only while expanded, and the final markdown of a streamed reply and history replay are rendered in short dispatcher slices so the window stays responsive while every message is still shown in full.
+
+The Dashboard has been redesigned across Connections, MCP and Skills with rounded hero headers and cards, pill tabs, searchable rows with tags, split-pane MCP details, a collapsible Skills locations expander and a status bar; shared buttons, combo boxes, list rows and tabs also use modern rounded Visual Studio-themed controls. Dark and custom themes use shell text and border brushes so icons, selected tabs and list cards remain visible, and the selected tab's pill border is complete on all four sides. Connection rows show how many servers are enabled and enable Edit, Test and Remove only when a server is selected. **Dashboard > Skills > Import** is now a menu with **From skill file… (SKILL.md)** and **From skill folder…**: a file import validates the frontmatter, creates a folder named for the skill and copies only that file as `SKILL.md`, refusing symlinks, invalid or oversized files, and applying the same overwrite confirmation and atomic replace rules as folder import.
+
+## Previously — 1.8.26 (2026-12-19)
 
 Version **1.8.26** modernizes the Chat header into a compact brand row and a single quiet toolbar with native Visual Studio theme tokens: the session picker is a rounded, glyph-led drop-down, and the prompt list, New chat, Delete, Project and **⋯** menu share one row (dropping under the brand in narrow panes). The **⋯** menu holds **Export**, **Import** and **Delete all**. **Export** writes the current conversation or every non-empty conversation for this solution to a plain-text JSON file; **Import** reads that file back, normalizes every conversation as untrusted input, merges by id keeping the newer `UpdatedUtc`, and reports added, updated, unchanged and skipped entries without evicting local chats past the 20-conversation limit. **Delete all** removes every conversation for the current solution after confirmation and leaves one fresh empty chat. The Dashboard **Sessions** tab and its Git sync backend, settings and tests have been removed.
 
@@ -147,7 +158,7 @@ Version **1.8.12** is what lets a turn actually run the project and test its ser
 
 Version **1.8.12** also compacts a long conversation the way opencode does. When the prompt size the last response reported, plus an estimate of what has changed since, reaches the model's context window minus a buffer (the larger of 15% of the window and 16 000 tokens, or **Compaction buffer (tokens)** when that leaves room), the older part of the conversation is no longer replaced by a prose summary: it is folded into a structured checkpoint written to opencode's template — objective, requirements, decisions, work state (completed, active, blocked), next move, relevant files, important context — and the newest **Keep beside the checkpoint (tokens)** stay word for word beside it; 15 000 is the opencode default. An existing checkpoint is updated rather than replaced, so a requirement recorded three compactions ago is still in the request, and a reply that ignores the template gets one reminder before the earlier checkpoint is kept. The checkpoint travels as one `user` message wrapping `<conversation-checkpoint>`, in the request copy only — the chat and the saved conversation keep every message — and the message the turn is answering is pinned in front of the kept rounds, so a fold can cost the thread but never the question. A provider that rejects a round as too long no longer ends the turn: the conversation is folded further below the size that was refused and the same round is sent again, up to four times. **`/compact`** on the LiteLLM backend folds the conversation now, sends nothing and leaves the chat idle until the next message; it is also a row in the `/` menu. **Compact automatically** under **Tools > Options > LiteLLM > Context** can be turned off, in which case only `/compact` compacts.
 
-For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.26** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
+For installation use **`LiteLLM.VisualStudio.vsix`**. Close Visual Studio, run the installer, reopen and confirm **1.8.27** under **Extensions > Manage Extensions > Installed**. Older filename-suffixed installers are not current output; replacing a VSIX does not update a running IDE.
 
 ## Requirements
 
@@ -229,18 +240,20 @@ When tool calling is enabled, file contents are read on demand. When tool callin
 
 ### Model-aware budgets and compaction (LiteLLM)
 
-Before compacting history, the extension counts serialized system instructions, attachments and the offered tool schemas, including the MCP selection for this turn. The remaining allowance is used for compacting old rounds into a checkpoint and shortening old tool results. Call/result pairing and protected recent rounds remain intact; only the request copy changes, not the saved or displayed transcript. The final serialized request is checked again before sending.
+Before compacting history, the extension counts serialized system instructions, attachments and the offered tool schemas, including the MCP selection for this turn. The remaining allowance is used for compacting old rounds into a checkpoint and shortening old tool results. Call/result pairing and protected recent rounds remain intact; only the request copy changes, not the saved or displayed transcript. The final serialized request is measured again; if it is still over the estimate it is sent anyway, and a provider "too long" rejection folds the older conversation and resends the same round.
 
 Model capacity comes from optional `/v1/models` fields (`context_window`, `context_length`, `max_model_len`, `model_info.max_input_tokens`, or a flat `max_input_tokens`, which is what a LiteLLM gateway returns). **Tools > Options > LiteLLM > General**, category **Context**, provides:
 
 - **Fallback context tokens:** `128000` by default when metadata is absent. This is an assumption to check against your endpoint, not an automatically discovered capacity.
 - **Model context overrides:** semicolon-separated `model-id=tokens` entries, such as `model-a=32768;model-b=200000`; server-specific model keys also work. Overrides take precedence over reported metadata.
 
-The estimate reserves configured output tokens plus 10% headroom (at least 1024 tokens), allows two serialized characters per remaining token, and retains the **300000-character safety ceiling**. This is not exact tokenization: non-Latin/token-dense inputs can still exceed the provider's actual limit. The Context row reports estimated request/history allowances; usage accounting remains based on actual server-reported tokens. If fixed inputs exhaust the budget, the turn explains why and stops; tools are never silently removed. Reduce attachments or select fewer MCP tools with `#` when needed.
+**Maximum tokens** (`Tools > Options > LiteLLM > General`, Chat category) controls the output allowance sent as `max_tokens`. `0` (the default) uses the selected model's reported output limit (LiteLLM `/v1/model/info` `max_output_tokens` or `limit.output`), falling back to 32000 tokens when the server reports none. A positive value overrides it for every model. The old 8192 default is lifted to automatic once; a value chosen afterwards, including 8192, is kept.
 
-For example, a 32768-token model with 8192 response tokens reserved has an estimated **42600-character** request allowance after headroom; fixed instructions and tool schemas consume part of that before history is budgeted. The 300000-character ceiling is therefore a maximum, not the allowance for every model. Refresh models to retrieve updated capacity metadata, or set an accurate override when metadata is absent or incorrect. Raising an assumed capacity cannot extend the provider's actual context window.
+The estimate reserves the effective output allowance (a positive override, or the model's output limit — capped at half a small window in automatic mode so an unknown fallback cannot swallow it) plus 10% headroom (at least 1024 tokens) and allows two serialized characters per remaining token. There is no separate fixed character ceiling: a large model's window is used to its actual size. This is not exact tokenization: non-Latin/token-dense inputs can still exceed the provider's actual limit. The Context row reports estimated request/history allowances; usage accounting remains based on actual server-reported tokens. An over-allowance request is still sent for the provider to decide; tools are narrowed only when dropping MCP schemas actually makes it fit, and are never silently removed otherwise.
 
-When older rounds are folded into a checkpoint, the transcript gains a **Compacted** row that opens to show what it covered — how many of your messages, replies and tool results, and which tools — the checkpoint the model was given instead, and a sentence confirming that the chat and the saved conversation keep every message. Only the request copy carries the checkpoint; the window and the stored session still hold every message, and the row comes back with them when the conversation is reopened. The three **Context** options decide when it happens and how much stays word for word: **Compact automatically**, **Keep beside the checkpoint (tokens)** (15 000 by default) and **Compaction buffer (tokens)** (0 means the larger of 15% of the window and 16 000). The decision is measured: the prompt size the last response reported plus two characters per token for what has changed since, while the final 300000-character bound is measured on the request itself.
+For example, a 32768-token model with 8192 response tokens reserved has an estimated **42600-character** request allowance after headroom; fixed instructions and tool schemas consume part of that before history is budgeted. Refresh models to retrieve updated capacity metadata, or set an accurate override when metadata is absent or incorrect. Raising an assumed capacity cannot extend the provider's actual context window.
+
+When older rounds are folded into a checkpoint, the transcript gains a **Compacted** row that opens to show what it covered — how many of your messages, replies and tool results, and which tools — the checkpoint the model was given instead, and a sentence confirming that the chat and the saved conversation keep every message. Only the request copy carries the checkpoint; the window and the stored session still hold every message, and the row comes back with them when the conversation is reopened. The three **Context** options decide when it happens and how much stays word for word: **Compact automatically**, **Keep beside the checkpoint (tokens)** (15 000 by default) and **Compaction buffer (tokens)** (0 means the larger of 15% of the window and 16 000). The decision is measured: the prompt size the last response reported plus two characters per token for what has changed since. A provider rejection is answered by folding the older conversation further and sending the same round again, up to four attempts.
 
 ## MCP servers
 
@@ -280,7 +293,7 @@ The EXE communicates over **stdio**. The first array item is the executable; rem
 
 ## Agent Skills
 
-Skills are folders containing `SKILL.md` with a name, description and instructions. **Dashboard > Skills** supports search, enable/disable, refresh, creation, import, editing, deletion and optional AI-generated drafts. Personal skills live in `%USERPROFILE%\.llm123\skills`; project discovery includes `.agents/skills` and optional `.github/skills` / `.claude/skills`. Duplicate definitions display their precedence rather than silently disappearing.
+Skills are folders containing `SKILL.md` with a name, description and instructions. **Dashboard > Skills** supports search, enable/disable, refresh, creation, import from a folder or a single file, editing, deletion and optional AI-generated drafts. **Import** opens a menu with **From skill file… (SKILL.md)** and **From skill folder…**. A file import reads its frontmatter, creates a folder named for the skill in the chosen Personal or Project scope, and copies only that file as `SKILL.md`; folder import copies the folder and its resources. Neither follows links, and an existing skill is replaced only after confirmation. Personal skills live in `%USERPROFILE%\.llm123\skills`; project discovery includes `.agents/skills` and optional `.github/skills` / `.claude/skills`. Duplicate definitions display their precedence rather than silently disappearing.
 
 Select skills from `/`, use `/skill name your request`, or let the LiteLLM model load relevant skills from their descriptions when automatic selection is enabled. Claude uses native discovery where possible instead of receiving duplicate bodies. Skills provide guidance, not permissions: importing a skill never runs its scripts or bypasses confirmation. See [SKILLS.md](SKILLS.md) for details.
 
@@ -347,7 +360,7 @@ Open **Tools > Options > LiteLLM** to configure tool calling and file editing.
 - Use Visual Studio **Undo** or the edit row's **Undo this edit** command to revert an applied change.
 - After the assistant changes a file, the solution is built automatically and the result appears as its own row in the chat. Any errors are handed straight back to the assistant, which fixes them and is built again — up to three times in a turn. This is on by default in Agent mode as **Verify the build after edits**, and it runs Visual Studio's own **Build Solution**, so a solution of any project type is built the way its project system expects rather than by a compiler-specific command.
 - **Verify the tests after edits** (off by default) runs the solution's test projects once a build has passed in the same round and hands any failures back to the assistant. It never runs against assemblies from an earlier round, and it needs **Verify the build after edits**. A solution with no test project is left alone; a test run that could not start or reported nothing gets its own row saying so rather than counting as a pass.
-- Set a maximum tool-round budget to prevent an agent turn from continuing indefinitely. When the limit is reached, the chat offers a Continue or Stop checkpoint.
+- **Tool-round wrap-up limit** (default 0 = no limit) optionally caps tool rounds. When a positive limit is reached, the next step removes the tools and adds opencode's maximum-steps instruction so the model finishes with a summary; your next message starts a fresh allowance. There is no Continue/Stop card.
 
 Build verification uses Visual Studio's success/cancellation events, not an empty Error List. **Failed, cancelled, unavailable and timed-out** builds never authorize tests; contradictory error diagnostics also block them. The current Error List is read as a standing system-prompt note each round, not saved as history or treated as evidence of a new build.
 
@@ -405,7 +418,7 @@ The Dashboard manages servers, models, MCP servers and the model list. **Tools >
 - Reasoning visibility.
 - Tool calling.
 - File editing, edit confirmation, build verification, and test verification.
-- Maximum tool rounds.
+- Tool-round wrap-up limit (0 = no limit).
 - MCP switches and limits.
 - Claude Code executable and permission lists.
 - Logging and context behavior.
@@ -455,9 +468,9 @@ Confirm the executable under **Tools > Options > LiteLLM > General**, category *
 
 Inspect progress and failure rows. Startup hooks/MCP can delay startup; `authentication_failed` API retries now stop with an explanation. Check Claude's own selected model, provider and credentials. A successful `claude auth status` does not prove a custom provider accepts the request; LiteLLM keys do not configure Claude.
 
-### Request context exceeds the safety budget
+### Provider says the request is too long
 
-No request was sent. The full serialized request exceeds its estimated model allowance or the 300000-character ceiling. Start a new chat, remove attachments or narrow MCP tools using `#`; verify the Context fallback/overrides against your provider. Fixed instructions and protected recent rounds cannot always be reduced by compaction.
+The request was sent and the provider rejected its context size. The extension folds the older conversation and resends the same round (up to four attempts). If it still fails, start a new chat, remove attachments or use `/compact`; verify the Context fallback/overrides against your provider. Fixed instructions and protected recent rounds cannot always be reduced by compaction.
 
 ### RTK does not appear
 

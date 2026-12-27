@@ -5,8 +5,9 @@ using Newtonsoft.Json;
 namespace LiteLLM.Core;
 
 /// <summary>What one attempt at fitting a request produced: the messages to send, the size that was measured on
-/// them, and how much of the transcript had to give way. <see cref="Fits"/> is the answer to the only question
-/// the caller has — may this be sent? — and <see cref="Describe"/> is what the user is told when it may not.</summary>
+/// them, and how much of the transcript had to give way. <see cref="Fits"/> says whether the request is inside the
+/// model-derived allowance; an oversized request is still sent, because the provider's own limit has the last word
+/// and its rejection is what triggers the overflow fold. <see cref="Describe"/> reports the measurement for the log.</summary>
 public sealed class RequestFit
 {
     internal RequestFit(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolDefinition>? tools, int limit,
@@ -38,13 +39,13 @@ public sealed class RequestFit
     public long ToolChars { get; }
     public long MessageChars => Size - ToolChars;
 
-    /// <summary>Says what the request weighs and what is in it, in the user's terms. A refusal that only says the
-    /// budget was exceeded leaves the reader guessing whether the transcript, an attachment or the schemas are the
-    /// part to give up.</summary>
+    /// <summary>Says what the request weighs and what is in it, in the user's terms, so a turn sent over the
+    /// estimate can be diagnosed in the log without guessing whether the transcript, an attachment or the schemas
+    /// are the heavy part.</summary>
     public string Describe() =>
         "Request context is " + Number(Size) + " characters against the " + Number(Limit)
-        + "-character budget (" + Number(MessageChars) + " of messages and attachments, " + Number(ToolChars)
-        + " of tool schemas). Reduce attachments or start a new conversation. No request was sent.";
+        + "-character estimated allowance (" + Number(MessageChars) + " of messages and attachments, "
+        + Number(ToolChars) + " of tool schemas).";
 
     private static string Number(long value) =>
         value.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -56,12 +57,11 @@ public sealed class RequestFit
 /// and the tool schemas, and the transcript is folded and shortened to what is left. That estimate is honest but
 /// not exact — the system prompt is serialized a second time, a server can add a tool between two rounds, and the
 /// JSON around the text costs more than the text — so a request can come out a few thousand characters over the
-/// line it was aimed at. The transport's safety bound then refuses the whole turn, which is the worst answer
-/// available: the work is done and nothing is sent.
-///
-/// So the request is measured after it is built, and what it is over by is taken out of the same place the
-/// estimate took it from — old tool-result bodies, never messages. Two passes, because the second is budgeted
-/// against the measured size rather than the estimated one.</summary>
+/// line it was aimed at. Refusing it locally would end the turn with the work done and nothing sent, so the
+/// request is measured after it is built and what is over the estimate is taken out of the same place the
+/// estimate took it from — old tool-result bodies, never messages. Whatever still does not fit is sent anyway:
+/// the provider's own limit decides, and a "too long" rejection folds and retries the round. Two passes, because
+/// the second is budgeted against the measured size rather than the estimated one.</summary>
 public static class RequestFitting
 {
     /// <summary>How many times one attempt may shorten before it reports what is left. A third pass has nothing

@@ -29,7 +29,28 @@ public partial class DashboardControl : UserControl
         Search.Width = narrow ? double.NaN : 240; Search.MaxWidth = narrow ? 340 : double.PositiveInfinity; Search.HorizontalAlignment = HorizontalAlignment.Stretch;
     }
     private void Changed(object sender, EventArgs e) => Dispatcher.Invoke(Reload);
-    private void Reload() { Servers.ItemsSource = null; Servers.ItemsSource = Services.Settings.Servers; ServerFilter.ItemsSource = new[] { "All servers" }.Concat(Services.Settings.Servers.Select(s => s.Name)); ServerFilter.SelectedIndex = Math.Max(0, ServerFilter.SelectedIndex); ReloadModels(); }
+    private void Reload()
+    {
+        var servers = Services.Settings.Servers;
+        Servers.ItemsSource = null;
+        Servers.ItemsSource = servers;
+        var enabled = servers.Count(s => s.Enabled);
+        ServersSummary.Text = servers.Count == 0
+            ? "No providers"
+            : enabled + " of " + servers.Count + " enabled";
+        ServerFilter.ItemsSource = new[] { "All servers" }.Concat(servers.Select(s => s.Name));
+        ServerFilter.SelectedIndex = Math.Max(0, ServerFilter.SelectedIndex);
+        UpdateServerActions();
+        ReloadModels();
+    }
+    private void UpdateServerActions()
+    {
+        if (EditServerButton == null || TestServerButton == null || RemoveServerButton == null) return;
+        var selected = Servers.SelectedItem != null;
+        EditServerButton.IsEnabled = selected;
+        TestServerButton.IsEnabled = selected;
+        RemoveServerButton.IsEnabled = selected;
+    }
     private void ReloadModels()
     {
         if (Models == null || Search == null || ServerFilter == null) return; var query = Search.Text ?? ""; var server = ServerFilter.SelectedItem as string;
@@ -64,7 +85,7 @@ public partial class DashboardControl : UserControl
     private async void Refresh_Click(object sender, RoutedEventArgs e) { await Services.RefreshAsync(CancellationToken.None); }
     private async void Test_Click(object sender, RoutedEventArgs e) { if (Servers.SelectedItem is ServerConfiguration server) try { await Services.TestAsync(server, CancellationToken.None); MessageBox.Show("Connected. Models were discovered successfully.", "LiteLLM"); } catch (Exception ex) { Services.Log(ex.ToString()); MessageBox.Show(ex.Message, "LiteLLM connection", MessageBoxButton.OK, MessageBoxImage.Warning); } }
     private void ModelEnabled_Changed(object sender, RoutedEventArgs e) { if ((sender as CheckBox)?.DataContext is ModelRow row) { if (row.Enabled) Services.Settings.DisabledModelKeys.Remove(row.Model.Key); else if (!Services.Settings.DisabledModelKeys.Contains(row.Model.Key)) Services.Settings.DisabledModelKeys.Add(row.Model.Key); Services.Save(); } }
-    private void Filter_Changed(object sender, EventArgs e) => ReloadModels(); private void Servers_SelectionChanged(object sender, SelectionChangedEventArgs e) { }
+    private void Filter_Changed(object sender, EventArgs e) => ReloadModels(); private void Servers_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateServerActions();
     private sealed class ModelRow
     {
         internal ModelRow(ModelInfo model, bool enabled, UsageLedgerEntry? usage)

@@ -52,6 +52,15 @@ public sealed class CoreTests
         var a = Guid.NewGuid(); var b = Guid.NewGuid(); var catalog = new ModelCatalog(); catalog.Put(a, new[] { new ModelInfo { Id = "gpt", ServerId = a, ServerName = "A" } }); catalog.Put(b, new[] { new ModelInfo { Id = "gpt", ServerId = b, ServerName = "B" } });
         var models = catalog.GetAll(new[] { a, b }); Assert.Equal(2, models.Count); Assert.NotEqual(models[0].Key, models[1].Key); Assert.Equal("B", catalog.Match(models[1].Key)?.ServerName);
     }
+    [Fact] public void ModelPickerLabel_DistinguishesConnectionsOfferingTheSameModel()
+    {
+        var a = new ModelInfo { Id = "z-ai/glm-5.3-flash", ServerId = Guid.NewGuid(), ServerName = "Glm" };
+        var b = new ModelInfo { Id = "z-ai/glm-5.3-flash", ServerId = Guid.NewGuid(), ServerName = "ArminGlm" };
+        Assert.Equal("z-ai/glm-5.3-flash · Glm", a.PickerLabel);
+        Assert.Equal("z-ai/glm-5.3-flash · ArminGlm", b.PickerLabel);
+        Assert.NotEqual(a.PickerLabel, b.PickerLabel);
+        Assert.Equal("Custom", new ModelInfo { Id = "id", DisplayName = "Custom" }.PickerLabel);
+    }
     [Fact] public void SettingsStore_RoundTripsWithoutPlaintextKey()
     {
         var file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid() + ".json"); try { var protectedKey = new ApiKeyProtector().Protect("secret-value"); var settings = new UserSettings(); settings.Servers.Add(new ServerConfiguration { ProtectedApiKey = protectedKey }); var store = new SettingsStore(file); store.Save(settings); Assert.DoesNotContain("secret-value", File.ReadAllText(file)); Assert.Equal(protectedKey, store.Load().Servers[0].ProtectedApiKey); } finally { if (File.Exists(file)) File.Delete(file); }
@@ -200,16 +209,6 @@ public sealed class CoreTests
     }
     [Theory, InlineData(HttpStatusCode.Unauthorized, "401"), InlineData((HttpStatusCode)429, "rate limit"), InlineData(HttpStatusCode.InternalServerError, "server")] public void Errors_AreActionable(HttpStatusCode status, string expected) => Assert.Contains(expected, ErrorMapper.ForStatus(status), StringComparison.OrdinalIgnoreCase);
 
-    [Fact] public void ToolRounds_GrowByHalfAndStopAtTheCeiling()
-    {
-        var limit = ChatStateLimits.DefaultToolRounds; var steps = new List<int>();
-        while (!ChatStateLimits.AtToolRoundsCeiling(limit)) { limit = ChatStateLimits.ExtendToolRounds(limit); steps.Add(limit); }
-        Assert.Equal(new[] { 38, 57, 86, 129, 194, 200 }, steps);   // the last step is clamped, not 291
-        Assert.Equal(ChatStateLimits.MaxToolRoundsCeiling, ChatStateLimits.ExtendToolRounds(ChatStateLimits.MaxToolRoundsCeiling));
-    }
-
-    [Theory, InlineData(0, 1), InlineData(-5, 1), InlineData(25, 25), InlineData(9999, 200)] public void ToolRounds_ClampKeepsAHandEditedSettingUsable(int stored, int expected) => Assert.Equal(expected, ChatStateLimits.ClampToolRounds(stored));
-
     [Fact] public void Sanitize_DropsCallsNeverAnsweredAndResultsThatAnswerNothing()
     {
         var clean = ChatStateLimits.Sanitize(new[]
@@ -238,7 +237,7 @@ public sealed class CoreTests
     [Fact] public void Settings_OlderFileWithoutToolRoundsGetsTheDefault()
     {
         var file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid() + ".json");
-        try { File.WriteAllText(file, "{\"Temperature\":0.5}"); Assert.Equal(ChatStateLimits.DefaultToolRounds, new SettingsStore(file).Load().MaxToolRounds); }
+        try { File.WriteAllText(file, "{\"Temperature\":0.5}"); Assert.Equal(ToolRoundLimit.Default, new SettingsStore(file).Load().MaxToolRounds); }
         finally { if (File.Exists(file)) File.Delete(file); }
     }
 

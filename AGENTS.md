@@ -389,15 +389,15 @@ take them lightly:
   first, and the sum is what is bounded: the largest message in a request is its system prompt and it sits at
   the head, so a transcript can go over on a message that may not be shortened, and shortening only the one
   that crosses the line leaves it over with every result in full;
-- the budget a request is finally held to is measured on the request that was built (`RequestFitting.Fit`),
-  not on the estimate taken before it existed. A few thousand characters of serialization and a re-serialized
-  instruction block separate the two, and that is enough to refuse a finished turn — the worst answer
-  available, since the work behind it is done. What is over comes out of old tool-result bodies in up to two
-  passes, the second spending the measurement the first one's estimate missed. A request that still does not
-  fit is rebuilt without the MCP schemas and retried, so the round continues on the built-in tools instead of
-  the turn ending on schemas it may not need; the row says so once, because the transcript only grows and
-  every later round takes the same path. Only then is the turn refused, and the message names the size reached
-  and how much of it is messages versus tool schemas;
+- the allowance a request is measured against on the built request (`RequestFitting.Fit`) is an estimate
+  from the model's window, not a hard local cap. A few thousand characters of serialization and a
+  re-serialized instruction block separate the estimate from the request, so what is over comes out of old
+  tool-result bodies in up to two passes, the second spending the measurement the first one's estimate
+  missed. The MCP schemas are dropped for the turn only when doing so actually makes the request fit; the row
+  says so once, because the transcript only grows and every later round takes the same path. A request still
+  over the estimate is **sent anyway**: the provider's own context limit has the last word, and its "too
+  long" rejection triggers the overflow fold and retry below instead of the turn ending locally. `Describe`
+  reports the measurement for the log;
 - the current Error List goes into the **system prompt** of each round and never into `_history`.
   It is read rather than built, and the block says so, so an entry predating the turn is not read
   as its result. In the history it would need `Sanitize` handling, would be written to the session,
@@ -407,7 +407,8 @@ take them lightly:
   (`max(15% of the window, 16 000)` tokens, or `CompactionBufferTokens` when that leaves room), and
   the decision is made from the provider's own `PromptTokens` for the last call plus a **two
   characters per token** estimate of what has grown since — this build has no tokenizer, so that
-  ratio is deliberately conservative and `RequestFitting` remains the hard character bound;
+  ratio is deliberately conservative and is used to trim old tool results before sending. The provider's
+  own limit still has the final say;
 - a compaction has one of three triggers — `Auto` (the ceiling was reached), `Overflow` (the provider
   rejected the round), `Manual` (`/compact`), stored by name on `CompactionReport` — and each writes
   the same fixed template. A reply that does not carry the template's headings is a failed compaction:
@@ -453,6 +454,13 @@ take them lightly:
   did not happen gets its own row saying so. `TestDiagnostics` reads the runner's output at the
   verbosity `SolutionTests` asks for (`/logger:console;verbosity=minimal`), so changing that flag
   changes what the parser sees.
+- tool rounds follow opencode: `ToolRoundLimit.Default` is 0, meaning no limit, and the loop ends when the
+  model answers without a tool call. A positive `MaxToolRounds` is a soft wrap-up, not a hard stop: the step
+  after that many tool rounds drops the tools, removes MCP/skill instructions, and appends opencode's
+  maximum-steps instruction (`ToolRoundLimit.MaxStepsPrompt` via `AgentPrompt.WithToolRound`); a tool call
+  the model still tries on that step is ignored and cleared so `Sanitize` stays satisfied. There is no
+  Continue/Stop card. `ToolRoundsUpgraded` lifts the old saved hard budget to 0 once in
+  `ExtensionServices.ApplyOptions`, the way `McpToolCap.Upgrade` lifts the old MCP cap;
 - the loop itself is `AgentHarness.RunAsync`, and it speaks to the window only through `IAgentView`.
   Only the tools that read nothing but the disk (`ContextTools.IsDiskOnly`) run as a batch, and their
   results are appended in the order the calls were announced — never the order they finished.
@@ -473,6 +481,17 @@ take them lightly:
   characters of Grafana tool schemas. `RequestFitting`'s last resort then dropped the MCP schemas on
   every round — a row saying so, and a model that truthfully had no such tool. Do not remove the flat
   spelling, and do not read `max_output_tokens` as a window.
+- **The output limit follows the model, the way opencode does.** `OutputBudget` resolves `max_tokens`:
+  `UserSettings.MaxTokens` is `0` (automatic) by default and takes the selected model's
+  `OutputWindowTokens` (from `limit.output` / `max_output_tokens`), falling back to 32000 for a model
+  without metadata; a positive setting is an explicit override for every model and for the utility
+  calls. `LiteLlmClient.CreatePayload` and `ModelRequestBudget.Limit` both resolve through it, and in
+  automatic mode the budget reserve never exceeds half the context window so the 32000 fallback cannot
+  swallow a small window. The old saved 8192 default is lifted once by `OutputBudget.Upgrade` with
+  `MaxTokensUpgraded` in `ExtensionServices.ApplyOptions`, the way `ToolRoundLimit` and `McpToolCap`
+  are. A reasoning model that spends the whole budget still produces a row naming the effective limit
+  and suggesting a lower reasoning variant; the loop does not auto-continue on `finish_reason=length`,
+  matching opencode.
 - what each model has spent is kept in a ledger (`UsageLedger`, under
   `%LOCALAPPDATA%\LiteLLM.VisualStudio\token-usage.json`), not summed from conversations when the
   Dashboard asks. Conversations are scoped per solution and capped, so a total derived from them

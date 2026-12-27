@@ -16,11 +16,15 @@ internal sealed class ExtensionServices : IDisposable
     private readonly AsyncPackage _package;
     private readonly SettingsStore _store = new SettingsStore();
     private readonly LiteLlmClient _client = new LiteLlmClient();
+    private readonly ChatSessionWriter _sessionWriter = new ChatSessionWriter();
     internal readonly ModelCatalog Catalog = new ModelCatalog();
     internal ChatSessionStore SessionStore { get; private set; } = new ChatSessionStore(ChatSessionStore.ScopedPath(""));
     private string _sessionScope = "";
     internal UserSettings Settings { get; private set; }
-    internal ChatSessionDocument Sessions { get; private set; }
+    /// <summary>The conversations for the current solution scope. Starts as one empty placeholder so the property
+    /// is always usable; <see cref="LoadSessionsAsync"/> replaces it with the file read on a worker thread before
+    /// the package publishes its services.</summary>
+    internal ChatSessionDocument Sessions { get; private set; } = EmptyDocument();
     /// <summary>What each model has cost across every conversation on this machine. Global rather than scoped
     /// with the conversations: a model is configured once for the whole IDE, so a total that reset when the user
     /// opened a different solution would answer a different question than "how much has this model used".</summary>
@@ -53,7 +57,7 @@ internal sealed class ExtensionServices : IDisposable
         _package = package;
         Settings = _store.Load();
         NormalizeSkillSettings(Settings);
-        Sessions = SessionStore.Load();
+        _sessionWriter.Failed += (_, ex) => Log("Chat session could not be saved: " + ex.Message);
         Usage = new UsageLedger();
         Mcp = new McpClient();
         // The dashboard's log panel keeps the full ring; the output pane gets the entries that describe a problem,
@@ -71,27 +75,80 @@ internal sealed class ExtensionServices : IDisposable
             if (swept > 0) Log("Removed " + swept + " stale MCP configuration file(s).");
         }
         catch (Exception ex) { Log("Stale MCP configuration files could not be swept: " + ex.Message); }
-        // Seeded once from what is already on disk: a conversation written before the ledger existed still kept
-        // its turns' usage, and a new build that showed zero would look as if those turns had been free.
-        if (Usage.Seed(ChatSessionStore.LoadAllSaved().SelectMany(d => d.Sessions)))
+    }
+
+    private static ChatSessionDocument EmptyDocument()
+    {
+        var session = ChatSessionStore.NewSession();
+        return new ChatSessionDocument { ActiveSessionId = session.Id, Sessions = new List<ChatSessionState> { session } };
+    }
+
+    /// <summary>Reads this machine's stored conversations and seeds the token ledger, both off the UI thread. A
+    /// scoped conversation file is several megabytes once it holds a few long turns, and doing this in the package's
+    /// constructor was blocking Visual Studio while it started.</summary>
+    internal async Task LoadSessionsAsync(CancellationToken token = default)
+    {
+        var store = SessionStore;
+        var loaded = await Task.Run(() =>
+        {
+            var sessions = store.Load();
+            // Seeded once from what is already on disk: a conversation written before the ledger existed still kept
+            // its turns' usage, and a new build that showed zero would look as if those turns had been free.
+            var all = ChatSessionStore.LoadAllSaved();
+            return new KeyValuePair<ChatSessionDocument, List<ChatSessionDocument>>(sessions, all);
+        }, token).ConfigureAwait(false);
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+        Sessions = loaded.Key;
+        if (Usage.Seed(loaded.Value.SelectMany(d => d.Sessions)))
         {
             try { Usage.Save(); }
             catch (Exception ex) { Log("Token usage ledger could not be written: " + ex.Message); }
         }
+        SessionsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Switches the conversation document to the solution currently open in Visual Studio. The full solution
-    /// path is used only to derive a stable local filename; it is never written into the conversation file.</summary>
+    /// path is used only to derive a stable local filename; it is never written into the conversation file. The file
+    /// is read and normalized on a worker thread, because it can hold several megabytes of long turns and opening a
+    /// solution must not freeze Visual Studio.</summary>
     internal async Task RefreshSessionScopeAsync()
     {
         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
         var dte = (DTE?)await _package.GetServiceAsync(typeof(DTE));
         var scope = dte?.Solution?.FullName ?? "";
         if (string.Equals(scope, _sessionScope, StringComparison.OrdinalIgnoreCase)) return;
+        // Persist the state the outgoing conversation had at the switch, then drain the writer before reading the
+        // incoming scope. Both happen while SessionStore is still the old one: a pending snapshot belongs to that
+        // file, and switching back before a background write landed must not read the older copy from disk.
+        SaveSessions();
         _sessionScope = scope;
-        SessionStore = new ChatSessionStore(ChatSessionStore.ScopedPath(scope));
-        Sessions = SessionStore.Load();
+        if (!await FlushSessionWritesAsync(scope).ConfigureAwait(true)) return;
+        var store = new ChatSessionStore(ChatSessionStore.ScopedPath(scope));
+        var document = await Task.Run(() => store.Load()).ConfigureAwait(false);
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        // Another scope switch may have started while this read was in flight; the newer one owns the document.
+        if (!string.Equals(scope, _sessionScope, StringComparison.OrdinalIgnoreCase)) return;
+        // A save raised while the new scope was loading still carries the old document and store. Drain it before
+        // swapping, so the writer cannot pair that snapshot with the new file or overwrite the old scope's save.
+        if (!await FlushSessionWritesAsync(scope).ConfigureAwait(true)) return;
+        SessionStore = store;
+        Sessions = document;
         SessionsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Waits for queued conversation writes to finish, returning to the UI thread between waits so a
+    /// save raised while a slow write is in flight is seen and drained as well. Returns false when another scope
+    /// switch has taken ownership while waiting; the caller then leaves the document to that switch.</summary>
+    private async Task<bool> FlushSessionWritesAsync(string scope)
+    {
+        while (true)
+        {
+            var pending = _sessionWriter.FlushAsync();
+            if (pending.IsCompleted) return string.Equals(scope, _sessionScope, StringComparison.OrdinalIgnoreCase);
+            await pending.ConfigureAwait(false);
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            if (!string.Equals(scope, _sessionScope, StringComparison.OrdinalIgnoreCase)) return false;
+        }
     }
     internal IReadOnlyList<ModelInfo> Models => Catalog.GetAll(Settings.Servers.Where(s => s.Enabled).Select(s => s.Id)).Where(m => !Settings.DisabledModelKeys.Contains(m.Key)).ToList();
     /// <summary>The last raw round trip, for the chat's copy commands.</summary>
@@ -101,7 +158,17 @@ internal sealed class ExtensionServices : IDisposable
     internal void ApplyOptions()
     {
         var o = (LiteLlmOptionsPage)_package.GetDialogPage(typeof(LiteLlmOptionsPage));
-        Settings.RequestTimeoutSeconds = o.RequestTimeoutSeconds; Settings.StreamResumeAttempts = o.StreamResumeAttempts; Settings.EnableStreaming = o.EnableStreaming; Settings.MaxTokens = o.MaxTokens; Settings.Temperature = o.Temperature; Settings.ShowReasoning = o.ShowReasoning; Settings.EnableToolCalling = o.EnableToolCalling; Settings.PermissionMode = o.PermissionMode; Settings.MaxToolRounds = o.MaxToolRounds; Settings.LoggingLevel = o.LoggingLevel;
+        // The old 8192 default was written by every save. Move that one value to automatic (the model's own
+        // output limit) once; a number chosen afterwards, including 8192, is kept by the marker.
+        var maxTokens = OutputBudget.Upgrade(o.MaxTokens, Settings.MaxTokensUpgraded);
+        if (maxTokens != o.MaxTokens)
+        {
+            o.MaxTokens = maxTokens;
+            try { o.SaveSettingsToStorage(); } catch { }
+        }
+        Settings.MaxTokens = OutputBudget.Normalize(maxTokens);
+        Settings.MaxTokensUpgraded = true;
+        Settings.RequestTimeoutSeconds = o.RequestTimeoutSeconds; Settings.StreamResumeAttempts = o.StreamResumeAttempts; Settings.EnableStreaming = o.EnableStreaming; Settings.Temperature = o.Temperature; Settings.ShowReasoning = o.ShowReasoning; Settings.EnableToolCalling = o.EnableToolCalling; Settings.PermissionMode = o.PermissionMode; Settings.LoggingLevel = o.LoggingLevel;
         Settings.EnableFileEditing = o.EnableFileEditing; Settings.ConfirmEachEdit = o.ConfirmEachEdit; Settings.VerifyBuildAfterEdits = o.VerifyBuildAfterEdits;
         Settings.EnableTerminalTools = o.EnableTerminalTools; Settings.ConfirmEachCommand = o.ConfirmEachCommand; Settings.CommandTimeoutSeconds = o.CommandTimeoutSeconds;
         Settings.RtkOutputMode = o.RtkOutputMode;
@@ -142,9 +209,34 @@ internal sealed class ExtensionServices : IDisposable
         Settings.McpToolsPerTurnUpgraded = true;
         Settings.McpToolsOnlyWhenMentioned = o.McpToolsOnlyWhenMentioned;
         Settings.McpLogLevel = o.McpLogLevel; Settings.McpStrictClaudeConfig = o.McpStrictClaudeConfig;
+        // The old option was a hard budget, and every save wrote it down. It is lifted once to the opencode
+        // default of no limit; a wrap-up point chosen afterwards is kept because the marker says the move is done.
+        var toolRounds = ToolRoundLimit.Upgrade(o.MaxToolRounds, Settings.ToolRoundsUpgraded);
+        if (toolRounds != o.MaxToolRounds)
+        {
+            o.MaxToolRounds = toolRounds;
+            try { o.SaveSettingsToStorage(); } catch { }
+        }
+        Settings.MaxToolRounds = ToolRoundLimit.Clamp(toolRounds);
+        Settings.ToolRoundsUpgraded = true;
     }
     internal void Save() { ApplyOptions(); _store.Save(Settings); SettingsChanged?.Invoke(this, EventArgs.Empty); }
-    internal void SaveSessions() { SessionStore.Save(Sessions); SessionsChanged?.Invoke(this, EventArgs.Empty); }
+    /// <summary>Saves the conversation document off the UI thread. The live document gets only the cheap
+    /// document-level normalization; per-session clipping, JSON serialization and the file replace run on the
+    /// writer's background worker against a snapshot, so a long turn's per-round save no longer blocks the window.
+    /// This deliberately does not raise <see cref="SessionsChanged"/>: an ordinary save must not rebuild the history
+    /// list or marshal a dispatcher call. Structural changes (new, delete, switch, import, scope) raise it once.</summary>
+    internal void SaveSessions()
+    {
+        ChatSessionStore.NormalizeDocument(Sessions);
+        _sessionWriter.Enqueue(SessionStore, ChatSessionStore.Snapshot(Sessions));
+    }
+
+    private void SaveSessionsAndNotify()
+    {
+        SaveSessions();
+        SessionsChanged?.Invoke(this, EventArgs.Empty);
+    }
 
     private static void NormalizeSkillSettings(UserSettings settings)
     {
@@ -188,18 +280,18 @@ internal sealed class ExtensionServices : IDisposable
     internal void ActivateSession(Guid id)
     {
         if (!Sessions.Sessions.Any(s => s.Id == id)) return;
-        Sessions.ActiveSessionId = id; Sessions.Sessions.First(s => s.Id == id).UpdatedUtc = DateTime.UtcNow; SaveSessions();
+        Sessions.ActiveSessionId = id; Sessions.Sessions.First(s => s.Id == id).UpdatedUtc = DateTime.UtcNow; SaveSessionsAndNotify();
     }
     internal ChatSessionState NewSession()
     {
-        var session = ChatSessionStore.NewSession(); Sessions.Sessions.Insert(0, session); Sessions.ActiveSessionId = session.Id; SaveSessions(); return session;
+        var session = ChatSessionStore.NewSession(); Sessions.Sessions.Insert(0, session); Sessions.ActiveSessionId = session.Id; SaveSessionsAndNotify(); return session;
     }
-    /// <summary>Deletes a conversation and moves the active pointer off it. Saving fires <see cref="SessionsChanged"/>,
+    /// <summary>Deletes a conversation and moves the active pointer off it. Saving notifies <see cref="SessionsChanged"/>,
     /// so the chat's history list is rebuilt from the document rather than patched, and the pointer it lands on is the
     /// one the chat then renders.</summary>
-    internal void DeleteSession(Guid id) { ChatSessionStore.Delete(Sessions, id); SaveSessions(); }
+    internal void DeleteSession(Guid id) { ChatSessionStore.Delete(Sessions, id); SaveSessionsAndNotify(); }
     /// <summary>Deletes every conversation in the current solution scope and leaves one fresh empty chat.</summary>
-    internal void DeleteAllSessions() { ChatSessionStore.DeleteAll(Sessions); SaveSessions(); }
+    internal void DeleteAllSessions() { ChatSessionStore.DeleteAll(Sessions); SaveSessionsAndNotify(); }
     /// <summary>Merges a conversation export into the current solution's document. When something changed, the
     /// newest imported conversation becomes active so the chat shows the result the user just asked for; unchanged
     /// files leave the pointer and the document alone.</summary>
@@ -213,7 +305,7 @@ internal sealed class ExtensionServices : IDisposable
             .OrderByDescending(session => session!.UpdatedUtc)
             .FirstOrDefault();
         if (newest != null) Sessions.ActiveSessionId = newest.Id;
-        SaveSessions();
+        SaveSessionsAndNotify();
         return result;
     }
     internal async Task RefreshAsync(CancellationToken token)
@@ -250,17 +342,18 @@ internal sealed class ExtensionServices : IDisposable
         return tools.ToList();
     }
 
-    internal Task StreamAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, Func<StreamUpdate, Task> update, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false)
+    /// <param name="disableTools">The optional wrap-up step of a turn sends no tools at all: the model has to answer
+    /// with text, as opencode's maximum-steps step does. The loop still measures and compacts the request; the
+    /// provider's own limit is what finally decides whether a request is too large.</param>
+    internal Task StreamAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, Func<StreamUpdate, Task> update, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false, bool disableTools = false)
     {
-        var tools = ToolsFor(mcpTools, skillTools);
-        RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
+        var tools = disableTools ? Array.Empty<ToolDefinition>() : ToolsFor(mcpTools, skillTools);
         var server = Settings.Servers.First(s => s.Id == model.ServerId); Log("Chat request started: " + model.Id + (model.VariantId.Length > 0 ? "#" + model.VariantId : "") + " on " + server.Name);
         return _client.StreamAsync(server, model, messages, Settings, tools, update, token);
     }
-    internal async Task<ChatMessage> CompleteAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false)
+    internal async Task<ChatMessage> CompleteAsync(ModelInfo model, IReadOnlyList<ChatMessage> messages, CancellationToken token, IReadOnlyList<ToolDefinition>? mcpTools = null, bool skillTools = false, bool disableTools = false)
     {
-        var tools = ToolsFor(mcpTools, skillTools);
-        RequestBudget.EnsureFits(messages, tools, ModelRequestBudget.Limit(model, Settings));
+        var tools = disableTools ? Array.Empty<ToolDefinition>() : ToolsFor(mcpTools, skillTools);
         return await _client.CompleteAsync(Settings.Servers.First(s => s.Id == model.ServerId), model, messages, Settings, tools, token);
     }
 
@@ -282,6 +375,6 @@ internal sealed class ExtensionServices : IDisposable
     }
     private async Task<IVsOutputWindowPane?> GetOutputPaneAsync() { var output = (IVsOutputWindow?)await _package.GetServiceAsync(typeof(SVsOutputWindow)); if (output == null) return null; var id = PackageGuids.OutputPane; output.CreatePane(ref id, "LiteLLM", 1, 1); output.GetPane(ref id, out var pane); return pane; }
     private async Task UpdateStatusAsync() { await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(); var bar = (IVsStatusbar?)await _package.GetServiceAsync(typeof(SVsStatusbar)); if (bar != null) { var text = Models.Count > 0 ? $"LiteLLM ✓  {Models.Count} models / {Settings.Servers.Count(s => s.Enabled)} servers" : $"LiteLLM ⚠  {Settings.Servers.Count(s => s.Enabled)} servers"; bar.SetText(text); } }
-    public void Dispose() { Skills.Dispose(); Mcp.Dispose(); Shells.Dispose(); Browser.Dispose(); _client.Dispose(); }
+    public void Dispose() { _sessionWriter.Dispose(); Skills.Dispose(); Mcp.Dispose(); Shells.Dispose(); Browser.Dispose(); _client.Dispose(); }
 }
 internal static class PackageGuids { internal static readonly Guid OutputPane = new Guid("0D30360D-A923-465B-94C4-760E67C28B7A"); }

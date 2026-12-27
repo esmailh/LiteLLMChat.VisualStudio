@@ -307,11 +307,21 @@ public sealed class LiteLlmClient : IDisposable
     public async Task<ChatMessage> CompleteAsync(ServerConfiguration server, ModelInfo model, IReadOnlyList<ChatMessage> messages, UserSettings settings, IReadOnlyList<ToolDefinition>? tools, CancellationToken cancellationToken, bool record = true)
     {
         LastUsage = null;
-        var payload = CreatePayload(model.RequestModelId, messages, settings, tools, false, false, model);
-        using (var response = await SendWithRetryAsync(() => CreateRequest(server, HttpMethod.Post, "v1/chat/completions", payload, model.Headers), settings.RequestTimeoutSeconds, cancellationToken).ConfigureAwait(false))
+        // Building the payload copies the whole transcript into a JObject tree and serializing it to the request body
+        // is megabytes on a long conversation. Both run on a worker rather than on whoever called (the chat window's
+        // UI thread), which is what kept Visual Studio responsive while a request was being sent.
+        var built = await Task.Run(() =>
+        {
+            var payload = CreatePayload(model.RequestModelId, messages, settings, tools, false, false, model);
+            var request = CreateRequest(server, HttpMethod.Post, "v1/chat/completions", payload, model.Headers);
+            return new BuiltRequest(payload, request);
+        }, cancellationToken).ConfigureAwait(false);
+        var payloadOfCall = built.Payload;
+        using (built.Request)
+        using (var response = await SendWithRetryAsync(() => CreateRequest(server, HttpMethod.Post, "v1/chat/completions", payloadOfCall, model.Headers), settings.RequestTimeoutSeconds, cancellationToken, built.Request).ConfigureAwait(false))
         {
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            var exchange = new HttpExchange { Url = Url(server, "v1/chat/completions"), RequestBody = Pretty(payload), ResponseBody = body, Status = (int)response.StatusCode, Streamed = false };
+            var exchange = new HttpExchange { Url = Url(server, "v1/chat/completions"), RequestBody = Pretty(payloadOfCall), ResponseBody = body, Status = (int)response.StatusCode, Streamed = false };
             if (record) LastExchange = exchange;
             EnsureSuccess(response, body, exchange);
             try
@@ -371,9 +381,18 @@ public sealed class LiteLlmClient : IDisposable
 
         while (true)
         {
-            var payload = CreatePayload(model.RequestModelId, request, settings, tools, true, includeUsage, model);
+            // See CompleteAsync: payload construction and JSON serialization are heavy enough to freeze the caller
+            // when it is the UI thread, so each attempt builds its request on a worker. A continuation is also a full
+            // request again, which is why this is inside the loop.
+            var built = await Task.Run(() =>
+            {
+                var builtPayload = CreatePayload(model.RequestModelId, request, settings, tools, true, includeUsage, model);
+                var builtRequest = CreateRequest(server, HttpMethod.Post, "v1/chat/completions", builtPayload, model.Headers);
+                return new BuiltRequest(builtPayload, builtRequest);
+            }, cancellationToken).ConfigureAwait(false);
+            var payload = built.Payload;
             if (payloadOfTurn == null) payloadOfTurn = payload;
-            using (var message = CreateRequest(server, HttpMethod.Post, "v1/chat/completions", payload, model.Headers))
+            using (var message = built.Request)
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeout.CancelAfter(deadline);
@@ -552,7 +571,23 @@ public sealed class LiteLlmClient : IDisposable
     private static bool IsAzure(ServerConfiguration server) => string.Equals(server.Provider, "Azure OpenAI", StringComparison.OrdinalIgnoreCase);
     private static string Pretty(JObject payload) => payload.ToString(Formatting.Indented);
 
-    private async Task<HttpResponseMessage> SendWithRetryAsync(Func<HttpRequestMessage> factory, int timeoutSeconds, CancellationToken cancellationToken)
+    /// <summary>One request built on a worker: the payload kept for the copy-request exchange, and the request
+    /// message that carries its serialized body. Both are created together so no part of building a long request
+    /// runs on the caller's thread.</summary>
+    private sealed class BuiltRequest
+    {
+        internal BuiltRequest(JObject payload, HttpRequestMessage request)
+        {
+            Payload = payload;
+            Request = request;
+        }
+
+        internal JObject Payload { get; }
+        internal HttpRequestMessage Request { get; }
+    }
+
+    private async Task<HttpResponseMessage> SendWithRetryAsync(Func<HttpRequestMessage> factory, int timeoutSeconds, CancellationToken cancellationToken,
+        HttpRequestMessage? first = null)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -561,7 +596,10 @@ public sealed class LiteLlmClient : IDisposable
                 timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, timeoutSeconds)));
                 try
                 {
-                    var response = await _http.SendAsync(factory(), HttpCompletionOption.ResponseContentRead, timeout.Token).ConfigureAwait(false);
+                    // The first attempt uses the request already built on the worker; retries build a fresh one
+                    // (HttpRequestMessage cannot be sent twice) off the thread pool continuation.
+                    var message = attempt == 0 && first != null ? first : factory();
+                    var response = await _http.SendAsync(message, HttpCompletionOption.ResponseContentRead, timeout.Token).ConfigureAwait(false);
                     if (attempt < 2 && ((int)response.StatusCode >= 500 || (int)response.StatusCode == 429)) { response.Dispose(); await Task.Delay(TimeSpan.FromMilliseconds(250 * (attempt + 1)), cancellationToken).ConfigureAwait(false); continue; }
                     return response;
                 }
@@ -618,7 +656,8 @@ public sealed class LiteLlmClient : IDisposable
     }
     private static JObject CreatePayload(string model, IReadOnlyList<ChatMessage> messages, UserSettings settings, IReadOnlyList<ToolDefinition>? tools, bool stream, bool includeUsage = false, ModelInfo? resolved = null)
     {
-        var payload = new JObject { ["model"] = model, ["stream"] = stream, ["temperature"] = settings.Temperature, ["max_tokens"] = settings.MaxTokens, ["messages"] = new JArray(messages.Select(Serialize)) };
+        var maxTokens = OutputBudget.Resolve(settings.MaxTokens, resolved);
+        var payload = new JObject { ["model"] = model, ["stream"] = stream, ["temperature"] = settings.Temperature, ["max_tokens"] = maxTokens, ["messages"] = new JArray(messages.Select(Serialize)) };
         // Without this a streamed answer carries no usage line at all: the server sends counts on a final chunk
         // only when the request asked for them, and a stream is the default path through this client.
         if (stream && includeUsage) payload["stream_options"] = new JObject { ["include_usage"] = true };
